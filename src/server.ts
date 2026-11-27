@@ -10,9 +10,12 @@ import { delegateModel } from './delegation.js';
 import { Fault, guard } from './protection.js';
 import { configuredSecrets, listCatalog } from './catalog.js';
 import { createTask, recordProgress, resumeTask } from './tasks.js';
+import { startWorkflow } from './workflow.js';
+import { managedCatalog } from './managed.js';
 
 const dir = process.env.AI_ORCHESTRATOR_HOME || join(process.env.LOCALAPPDATA || join(homedir(), '.local', 'share'), 'ai-orchestrator');
 const tools = [
+  ['start_workflow', 'Split a project task into selected role stages in execution order. Pins provider/model assignments from the worktree role file plus optional per-task overrides. Resume for the current step and hand off relevant facts from prior results. Record actual test execution for run_tests.', schema.workflow],
   ['create_task', 'Create a local task and first step atomically. Reuse the same key if the response is lost.', schema.create],
   ['record_progress', 'Record local evidence or decisions with a stable event key. Only complete_local or follow_up can create a next step.', schema.progress],
   ['delegate_model', 'Use the role default unless the user selects a model or provider. Read orchestrator://models to see configured choices. Evidence requires project approval. For unknown calls obtain explicit human consent for RETRY <call_id> before passing user_authorization and retry_of_call_id. Never invent consent.', schema.delegate],
@@ -23,8 +26,10 @@ async function main() {
   const db = openStore(dir);
   const server = new Server({ name: 'ai-orchestrator', version: '1.0.0' }, { capabilities: { tools: {}, resources: {} } });
   const resource = { uri: 'orchestrator://models', name: 'Configured providers, models and defaults', mimeType: 'application/json' };
-  server.setRequestHandler(ListResourcesRequestSchema, () => ({ resources: [resource] }));
+  const managers = { ...resource, uri: 'orchestrator://managers', name: 'Cockpit and CC Switch provider/model choices' };
+  server.setRequestHandler(ListResourcesRequestSchema, () => ({ resources: [resource, managers] }));
   server.setRequestHandler(ReadResourceRequestSchema, ({ params }) => {
+    if (params.uri === managers.uri) return { contents: [{ ...managers, text: JSON.stringify(managedCatalog()) }] };
     if (params.uri !== resource.uri) throw new McpError(ErrorCode.InvalidParams, 'Unknown resource.');
     return { contents: [{ uri: resource.uri, mimeType: resource.mimeType, text: JSON.stringify(listCatalog(dir)) }] };
   });
@@ -39,6 +44,7 @@ async function main() {
       }
       let result;
       switch (params.name) {
+        case 'start_workflow': result = startWorkflow(db, parse(schema.workflow)); break;
         case 'create_task': result = createTask(db, parse(schema.create)); break;
         case 'record_progress': result = recordProgress(db, parse(schema.progress)); break;
         case 'delegate_model': result = await delegateModel(db, dir, parse(schema.delegate)); break;

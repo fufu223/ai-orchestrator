@@ -73,10 +73,87 @@ async function fixture(t) {
   return { connect, create, home, tree, model, requests, auth, paths, goSessions, configure, clean, baseURL: profile.base_url };
 }
 
+test('Harness Flash resolves its implicit Go base and dispatches the configured reasoning effort', async t => {
+  const f = await fixture(t);
+  const model = 'deepseek-v4.1-flash';
+  const selection = { source: 'cc-switch-dsh', provider: 'opencode-go', model, reasoning_effort: 'high' };
+  mkdirSync(join(f.home,'.cc-switch'));
+  const db = new DatabaseSync(join(f.home,'.cc-switch','cc-switch.db'));
+  const settings = { options: { baseURL: null, apiKey: 'fixture-dsh', headers: {} }, models: { [model]: { id: model } } };
+  try {
+    db.exec('create table providers(id text,name text,app_type text,settings_config text)');
+    const insert = db.prepare('insert into providers values(?,?,?,?)');
+    insert.run(selection.provider,'OpenCode','opencode',JSON.stringify({ ...settings, npm:'@ai-sdk/openai-compatible', options:{baseURL:f.baseURL,apiKey:'fixture-other'} }));
+    insert.run(selection.provider,'Harness','dsh',JSON.stringify(settings));
+    const probe = `import {managedProfile} from ${JSON.stringify(new URL('../dist/managed.js',import.meta.url).href)}; console.log(managedProfile(${JSON.stringify(selection)}).base_url)`;
+    const base = execFileSync(process.execPath,['--input-type=module','-e',probe],{ encoding:'utf8',env:{...process.env,AI_ORCHESTRATOR_MANAGER_HOME:f.home} }).trim();
+    assert.equal(base,'https://opencode.ai/inference/go/openai/v1');
+    settings.options.baseURL = new URL('/inference/go/openai/v1',f.baseURL).href;
+    db.prepare("update providers set settings_config=? where app_type='dsh'").run(JSON.stringify(settings));
+  } finally { db.close(); }
+  writeFileSync(join(f.tree,'.ai-orchestrator.roles.json'), JSON.stringify({ roles: { testing: selection } }));
+  const session = await f.connect();
+  const ids = await session.call('start_workflow',{title:'Harness model',goal:'Check local route',worktree:f.tree,idempotency_key:'harness',stages:['testing']});
+  const call = await session.call('delegate_model',{...ids,role:'testing',goal:'Check local route',question:'Give one test case.'});
+  assert.equal(call.status,'done');
+  assert.equal(call.endpoint,'cc-switch-dsh:opencode-go');
+  assert.deepEqual(f.paths,['/inference/go/openai/v1/chat/completions']);
+  assert.deepEqual(f.auth,[['Bearer fixture-dsh',undefined]]);
+  assert.deepEqual(f.goSessions,[['ai-orchestrator/1.0.0',ids.task_id]]);
+  assert.equal(f.requests[0].reasoning_effort,'high');
+  assert.equal(f.requests[0].model,model);
+});
+
+test('project workflow pins each route, recovers failed tests and hands off through documentation', async t => {
+  const a = await fixture(t), b = await fixture(t);
+  const provider = 'same-id', model = 'shared';
+  const c = { source: 'cockpit', provider, model }, cc = { ...c, source: 'cc-switch' };
+  mkdirSync(join(a.home,'.cockpit_tools'));
+  writeFileSync(join(a.home,'.cockpit_tools','codex_model_providers.json'),JSON.stringify([{ id: provider, name: 'Fixture A', baseUrl: a.baseURL,
+    modelCatalog: [model], wireApi: 'chat_completions', authScheme: 'x-api-key', apiKeys: [{apiKey:'fixture-a'}] }]));
+  mkdirSync(join(a.home,'.cc-switch'));
+  const db = new DatabaseSync(join(a.home,'.cc-switch','cc-switch.db'));
+  db.exec('create table providers(id text,name text,app_type text,settings_config text)');
+  db.prepare('insert into providers values(?,?,?,?)').run(provider,'Fixture B','opencode',JSON.stringify({npm:'@ai-sdk/openai-compatible',
+    options:{baseURL:b.baseURL,apiKey:'fixture-b'},models:{[model]:{}}})); db.close();
+  const roles = { analysis:c, development:c, testing:cc, documentation:c };
+  const file = join(a.tree,'.ai-orchestrator.roles.json'); writeFileSync(file,JSON.stringify({roles}));
+  let session = await a.connect();
+  const input = {title:'Project roles',goal:'Run a full workflow',worktree:a.tree,idempotency_key:'wf',stages:Object.keys(roles),overrides:{documentation:cc}};
+  const start = await session.call('start_workflow',input);
+  const task = {task_id:start.task_id};
+  const state = () => session.call('resume_task', task);
+  writeFileSync(file,JSON.stringify({roles:{analysis:cc}}));
+  assert.deepEqual(await session.call('start_workflow',input),start);
+  async function step(phase,exitCode) {
+    const current = (await state()).todo[0]; assert.equal(current.phase,phase);
+    const ids = {...task,step_id:current.id};
+    if (current.kind === 'model') {
+      const result=await session.call('delegate_model',{...ids,role:phase,goal:input.goal,question:'Give the next deliverable.'});
+      assert.equal(result.status,'done'); assert.equal(result.endpoint,`${current.assignment.source}:${provider}`);
+    } else {
+      const event={...ids,idempotency_key:current.id,action:'complete_local',category:'verified',summary:'Local check',
+        ...(exitCode === undefined ? {} : {execution:{command:'node --test',exit_code:exitCode,summary:exitCode?'Assertion failed':'All passed'}})};
+      const saved=await session.call('record_progress',event);
+      assert.deepEqual(await session.call('record_progress',event),saved);
+    }
+  }
+  await step('analysis'); await step('development'); await step('apply_patch'); await step('testing');
+  const gate=(await state()).todo[0];
+  await session.call('record_progress',{...task,step_id:gate.id,idempotency_key:'skip',action:'complete_local',category:'verified',summary:'Claimed success'},'execution_required');
+  await step('run_tests',1); await session.client.close(); session=await a.connect();
+  assert.equal((await state()).events.at(-1).execution.exit_code,1);
+  await step('development'); await step('apply_patch'); await step('run_tests',0); await step('documentation'); await step('write_docs');
+  const final=await state(); assert.equal(final.closed,true); assert.equal(final.todo.length,0);
+  assert.deepEqual(a.auth,Array(3).fill([undefined,'fixture-a']));
+  assert.deepEqual(b.auth,Array(2).fill(['Bearer fixture-b',undefined]));
+  assert.ok(!JSON.stringify(final).includes('fixture-a') && !JSON.stringify(final).includes('fixture-b'));
+});
+
 test('lost write acknowledgements: same IDs after restart, conflict on changed input, facts and drift retained', async t => {
   const f = await fixture(t);
   const a = await f.connect();
-  assert.deepEqual((await a.client.listTools()).tools.map(x => x.name).sort(), ['create_task','delegate_model','record_progress','resume_task']);
+  assert.deepEqual((await a.client.listTools()).tools.map(x => x.name).sort(), ['create_task','delegate_model','record_progress','resume_task','start_workflow']);
   const create = { ...f.create('local'), idempotency_key: 'stable' };
   const first = await a.call('create_task', create);
   const event = await a.call('record_progress', { ...first, ...note });

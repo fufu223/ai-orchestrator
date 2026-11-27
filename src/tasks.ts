@@ -4,6 +4,7 @@ import type { Create, Progress } from './contract.js';
 import { transaction } from './database.js';
 import { Fault, fingerprint, guard } from './protection.js';
 import { snapshot } from './worktree.js';
+import { advanceWorkflow } from './workflow.js';
 
 function addStep(db: DatabaseSync, task: string, step: Create['first_step']) {
   const id = randomUUID();
@@ -49,6 +50,11 @@ export function recordProgress(db: DatabaseSync, input: Progress) {
     }
     const step = db.prepare('SELECT s.*,t.closed FROM steps s JOIN tasks t ON t.id=s.task_id WHERE s.task_id=? AND s.id=?').get(task_id, step_id);
     if (!step || step.closed) throw new Fault('invalid_step', 'Use a step belonging to an open task.');
+    if (step.phase && (next_step || action === 'follow_up' || action === 'close_task'))
+      throw new Fault('workflow_managed', 'Next steps are managed by the workflow.');
+    const testGate = step.phase === 'run_tests' && action === 'complete_local';
+    if (Boolean(input.execution) !== testGate)
+      throw new Fault('execution_required', 'Supply command, exit_code and summary when completing the local test step.');
     if (action === 'complete_local') {
       if (step.kind !== 'local' || step.status !== 'pending') throw new Fault('invalid_transition', 'Only a pending local step can be completed here.');
       db.prepare("UPDATE steps SET status='done' WHERE id=?").run(step_id);
@@ -60,7 +66,8 @@ export function recordProgress(db: DatabaseSync, input: Progress) {
         throw new Fault('open_steps', 'Complete outstanding steps before closing the task.');
       db.prepare('UPDATE tasks SET closed=1 WHERE id=?').run(task_id);
     }
-    const result = { event_id: randomUUID(), task_id, step_id, next_step_id: next_step ? addStep(db, task_id, next_step) : null };
+    const nextId = step.phase && action === 'complete_local' ? advanceWorkflow(db,task_id,!!input.execution?.exit_code) : next_step ? addStep(db, task_id, next_step) : null;
+    const result = { event_id: randomUUID(), task_id, step_id, next_step_id: nextId, ...(input.execution ? { execution: input.execution } : {}) };
     db.prepare('INSERT INTO events(id,task_id,step_id,idempotency_key,input_hash,category,summary,evidence,result) VALUES(?,?,?,?,?,?,?,?,?)')
       .run(result.event_id, task_id, step_id, idempotency_key, hash, input.category, input.summary, JSON.stringify(input.evidence), JSON.stringify(result));
     return result;
@@ -91,13 +98,13 @@ export function resumeTask(db: DatabaseSync, task: string) {
   const records = transaction(db, () => {
     const row = db.prepare('SELECT * FROM tasks WHERE id=?').get(task);
     if (!row) throw new Fault('not_found', 'Task not found.');
-    const steps = db.prepare('SELECT id,seq,kind,description,status FROM steps WHERE task_id=? ORDER BY seq').all(task)
-      .map(s => ({ ...s, status: s.status, label: `step-${String(s.seq).padStart(3, '0')}` }));
-    const events = db.prepare('SELECT id,step_id,category,summary,evidence,created FROM events WHERE task_id=? ORDER BY rowid').all(task)
-      .map(e => ({ ...e, category: e.category, evidence: JSON.parse(String(e.evidence)) }));
+    const steps = db.prepare('SELECT id,seq,kind,description,status,phase,assignment FROM steps WHERE task_id=? ORDER BY seq').all(task)
+      .map(s => ({ ...s, assignment: JSON.parse(String(s.assignment ?? 'null')), status: s.status, label: `step-${String(s.seq).padStart(3, '0')}` }));
+    const events = db.prepare('SELECT id,step_id,category,summary,evidence,created,result FROM events WHERE task_id=? ORDER BY rowid').all(task)
+      .map(({ result, ...e }) => ({ ...e, category: e.category, evidence: JSON.parse(String(e.evidence)), execution: JSON.parse(String(result)).execution ?? null }));
     const calls = db.prepare('SELECT * FROM calls WHERE task_id=? ORDER BY rowid').all(task).map(callView);
     return { task_id: task, title: row.title, goal: row.goal, closed: Boolean(row.closed), original: JSON.parse(String(row.snapshot)),
-      steps, events, verified_facts: events.filter(e => e.category === 'verified'), model_opinions: calls.filter(c => c.status === 'done'),
+      workflow: JSON.parse(String(row.workflow ?? 'null')), steps, events, verified_facts: events.filter(e => e.category === 'verified'), model_opinions: calls.filter(c => c.status === 'done'),
       unknown_calls: calls.filter(c => c.status === 'unknown'), calls, todo: steps.filter(s => s.status !== 'done') };
   }, false);
   let current = null;

@@ -5,6 +5,8 @@ import { transaction } from './database.js';
 import { selectProvider } from './provider.js';
 import { callView, effectiveStatus } from './tasks.js';
 import { Fault, fingerprint, guard } from './protection.js';
+import { advanceWorkflow } from './workflow.js';
+import type { Binding } from './contract.js';
 
 
 export async function delegateModel(db: DatabaseSync, dir: string, input: Delegate) {
@@ -12,13 +14,16 @@ export async function delegateModel(db: DatabaseSync, dir: string, input: Delega
   const { task_id, step_id, retry_of_call_id: parent, user_authorization: authorization, ...fields } = input;
   if ((parent && authorization !== `RETRY ${parent}`) || (!parent && authorization))
     throw new Fault('authorization_required', 'Obtain explicit user authorization for this call ID: RETRY <call_id>.');
-  const step = db.prepare(`SELECT t.snapshot,s.kind FROM steps s JOIN tasks t ON t.id=s.task_id
+  const step = db.prepare(`SELECT t.snapshot,s.kind,s.phase,s.assignment FROM steps s JOIN tasks t ON t.id=s.task_id
     WHERE s.id=? AND s.task_id=?`).get(step_id, task_id);
   if (step?.kind !== 'model') throw new Fault('invalid_step', 'Use a model step belonging to this task.');
+  const binding: Binding | undefined = step.assignment ? JSON.parse(String(step.assignment)) : undefined;
+  if (binding && (step.phase !== fields.role || (fields.model && fields.model !== binding.model) || (fields.provider && fields.provider !== binding.provider)))
+    throw new Fault('assignment_conflict', 'Use the assignment pinned to this workflow step.');
   // Replays inherit the actual selection made on this step, even after defaults change.
   const previous = db.prepare('SELECT original_input FROM calls WHERE step_id=? ORDER BY attempt_no DESC LIMIT 1').get(step_id);
   const pinned = previous ? JSON.parse(String(previous.original_input)) as Delegate : undefined;
-  const p = selectProvider(dir, { ...input, provider: input.provider ?? pinned?.provider, model: input.model ?? pinned?.model }, JSON.parse(String(step.snapshot)).root);
+  const p = selectProvider(dir, { ...input, provider: input.provider ?? pinned?.provider, model: input.model ?? pinned?.model }, JSON.parse(String(step.snapshot)).root, binding);
   const hash = fingerprint([task_id, step_id, fields.role, p.alias, p.baseURL, p.keyEnv, p.body]);
   const byId = (id: string) => db.prepare('SELECT * FROM calls WHERE id=?').get(id);
 
@@ -77,6 +82,7 @@ export async function delegateModel(db: DatabaseSync, dir: string, input: Delega
   return transaction(db, () => {
     db.prepare("UPDATE calls SET status='done',result=?,usage=?,elapsed_ms=? WHERE id=?").run(result, usage, Date.now() - started, claim.id);
     db.prepare("UPDATE steps SET status='done' WHERE id=?").run(step_id);
+    if (binding) advanceWorkflow(db, task_id);
     return callView(byId(claim.id)!);
   });
 }
