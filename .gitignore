@@ -4,3 +4,5 @@ dist/
 .env*
 config.json
 *.log
+.ai-orchestrator.roles.json
+.idea/
