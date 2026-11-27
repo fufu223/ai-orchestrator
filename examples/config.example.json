@@ -1,11 +1,16 @@
 {
-  "roles": {
-    "review": {
-      "alias": "review-provider",
-      "model": "your-review-model",
-      "base_url": "https://models.example.invalid/v1",
+  "default": "primary/reasoner",
+  "providers": {
+    "primary": {
+      "base_url": "https://primary.example.invalid/v1",
       "key_env": "AI_ORCHESTRATOR_REVIEW_KEY",
-      "evidence_worktrees": []
+      "models": ["reasoner", "fast"]
+    },
+    "secondary": {
+      "base_url": "https://secondary.example.invalid/v1",
+      "key_env": "SECONDARY_MODEL_KEY",
+      "models": { "reasoner": "vendor/reasoner-v2" }
     }
-  }
+  },
+  "roles": { "documentation": "primary/fast" }
 }

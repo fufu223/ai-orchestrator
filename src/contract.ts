@@ -4,6 +4,7 @@ const text = z.string().trim().min(1).max(16000);
 const key = z.string().trim().min(1).max(160);
 const list = z.array(text).max(32).default([]);
 const step = z.strictObject({ kind: z.enum(['local', 'model']), description: text });
+export const role = z.enum(['analysis', 'development', 'testing', 'documentation', 'review']);
 export const create = z.strictObject({
   title: text, goal: text, worktree: text, first_step: step, idempotency_key: key.optional()
 });
@@ -14,7 +15,9 @@ export const progress = z.strictObject({
   evidence: list, next_step: step.optional()
 });
 export const delegate = z.strictObject({
-  task_id: z.uuid(), step_id: z.uuid(), role: z.enum(['analysis', 'review', 'documentation']),
+  task_id: z.uuid(), step_id: z.uuid(), role,
+  model: key.optional().describe('Local model name. Omit to use the role default.'),
+  provider: key.optional().describe('Configured provider name, for example when a model has multiple suppliers.'),
   goal: text, constraints: list, facts: list, question: text, evidence: list,
   retry_of_call_id: z.uuid().optional(), user_authorization: text.optional()
 });

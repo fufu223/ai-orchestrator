@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
+import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -22,11 +23,14 @@ async function fixture(t) {
   const git = (...args) => execFileSync('git', ['-C', tree, ...args], { stdio: 'pipe' });
   git('init', '-b', 'main');
   git('-c', 'user.name=Example', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', 'fixture');
-  const clients = [], requests = [], logs = [];
+  const clients = [], requests = [], logs = [], auth = [], paths = [], goSessions = [];
   const model = { mode: 'ok', received: null, release: null };
   const http = createServer(async (req, res) => {
     let raw = ''; for await (const chunk of req) raw += chunk;
     requests.push(JSON.parse(raw));
+    paths.push(req.url);
+    goSessions.push([req.headers['user-agent'],req.headers['x-opencode-session']]);
+    auth.push([req.headers.authorization, req.headers['x-api-key']]);
     if (model.mode === 'hold') await new Promise(resolve => { model.release = resolve; model.received?.(); });
     if (model.mode === 'disconnect') return res.destroy();
     if (model.mode === 'error') { res.writeHead(503); return res.end(secret); }
@@ -47,7 +51,7 @@ async function fixture(t) {
   });
   async function connect() {
     const transport = new StdioClientTransport({ command: process.execPath, args: [serverFile], stderr: 'pipe',
-      env: { AI_ORCHESTRATOR_HOME: home, FIXTURE_MODEL_KEY: 'fixture-auth-only', PATH: process.env.PATH } });
+      env: { AI_ORCHESTRATOR_HOME: home, AI_ORCHESTRATOR_MANAGER_HOME: home, FIXTURE_MODEL_KEY: 'fixture-auth-only', PATH: process.env.PATH } });
     transport.stderr.on('data', b => logs.push(b.toString()));
     const client = new Client({ name: 'acceptance', version: '1' });
     await client.connect(transport); clients.push(client);
@@ -66,7 +70,7 @@ async function fixture(t) {
       assert.equal(readFileSync(join(home, file)).includes(Buffer.from(secret)), false, file);
     assert.equal(logs.join('').includes(secret), false);
   }
-  return { connect, create, home, tree, model, requests, configure, clean };
+  return { connect, create, home, tree, model, requests, auth, paths, goSessions, configure, clean, baseURL: profile.base_url };
 }
 
 test('lost write acknowledgements: same IDs after restart, conflict on changed input, facts and drift retained', async t => {
@@ -198,4 +202,59 @@ test('missing model key rolls back the claim; changed profiles cannot reuse or r
   await a.call('delegate_model', { ...ids, ...review }, 'step_conflict');
   await a.call('delegate_model', { ...ids, ...review, retry_of_call_id: unknown.call_id, user_authorization: `RETRY ${unknown.call_id}` }, 'invalid_retry');
   assert.equal(f.requests.length, 1);
+});
+
+test('catalog resolves defaults, model aliases and explicit providers at the actual HTTP endpoint', async t => {
+  const primary = await fixture(t), secondary = await fixture(t);
+  const providers = {
+    primary: { base_url: primary.baseURL, key_env: 'FIXTURE_MODEL_KEY', models: ['shared', 'fast'] },
+    secondary: { base_url: secondary.baseURL, key_env: 'FIXTURE_MODEL_KEY', models: { shared: 'vendor/shared', specialist: 'vendor/specialist' } }
+  };
+  const settings = { default: 'primary/shared', roles: { documentation: 'primary/fast' }, providers };
+  const configure = () => writeFileSync(join(primary.home, 'config.json'), JSON.stringify(settings));
+  configure();
+  const session = await primary.connect();
+  assert.equal((await session.client.listResources()).resources[0].uri, 'orchestrator://models');
+  const resource = await session.client.readResource({ uri: 'orchestrator://models' });
+  const view = JSON.parse(resource.contents[0].text);
+  assert.deepEqual(view, { default: settings.default, roles: settings.roles, providers: [
+    { provider: 'primary', models: ['shared', 'fast'] }, { provider: 'secondary', models: ['shared', 'specialist'] }
+  ] });
+  async function run(selection) {
+    const ids = await session.call('create_task', primary.create());
+    return session.call('delegate_model', { ...ids, ...review, ...selection });
+  }
+  assert.equal((await run({})).model, 'shared');
+  assert.equal((await run({ role: 'documentation' })).model, 'fast');
+  assert.equal((await run({ model: 'shared' })).endpoint, 'primary');
+  assert.equal((await run({ provider: 'secondary' })).model, 'vendor/shared');
+  assert.equal((await run({ model: 'specialist' })).endpoint, 'secondary');
+  assert.deepEqual(primary.requests.map(r => r.model), ['shared','fast','shared']);
+  assert.deepEqual(secondary.requests.map(r => r.model), ['vendor/shared','vendor/specialist']);
+  const ids = await session.call('create_task', primary.create());
+  settings.providers.third = { ...providers.primary, models: ['specialist'] }; configure();
+  await session.call('delegate_model', { ...ids, ...review, model: 'specialist' }, 'ambiguous_provider');
+  await session.call('delegate_model', { ...ids, ...review, provider: 'missing' }, 'route_unavailable');
+  assert.equal(primary.requests.length + secondary.requests.length, 5);
+});
+
+test('changing defaults preserves the provider of an unknown call and its successful replay', async t => {
+  const a = await fixture(t), b = await fixture(t);
+  const providers = { a: { base_url: a.baseURL, key_env: 'FIXTURE_MODEL_KEY', models: ['same'] },
+    b: { base_url: b.baseURL, key_env: 'FIXTURE_MODEL_KEY', models: ['same'] } };
+  const configure = d => writeFileSync(join(a.home, 'config.json'), JSON.stringify({ default: d, providers }));
+  configure('a/same');
+  const s = await a.connect();
+  const ids = await s.call('create_task', a.create());
+  const input = { ...ids, ...review };
+  a.model.mode = 'disconnect';
+  const lost = await s.call('delegate_model', input);
+  assert.equal(lost.retry_input.provider, 'a'); assert.equal(lost.retry_input.model, 'same');
+  configure('b/same'); a.model.mode = 'ok';
+  assert.equal((await s.call('delegate_model', input)).call_id, lost.call_id);
+  const retry = { ...input, retry_of_call_id: lost.call_id, user_authorization: `RETRY ${lost.call_id}` };
+  await s.call('delegate_model', { ...retry, provider: 'b' }, 'invalid_retry');
+  const done = await s.call('delegate_model', retry); assert.equal(done.endpoint, 'a');
+  assert.equal((await s.call('delegate_model', input)).call_id, done.call_id);
+  assert.equal(a.requests.length, 2); assert.equal(b.requests.length, 0);
 });

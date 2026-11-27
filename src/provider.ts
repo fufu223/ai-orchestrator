@@ -1,35 +1,23 @@
-import { readFileSync } from 'node:fs';
-import { join, normalize } from 'node:path';
-import { z } from 'zod';
+import { normalize } from 'node:path';
 import OpenAI from 'openai';
 import type { Delegate } from './contract.js';
 import { Fault, guard } from './protection.js';
+import { resolveProfile } from './catalog.js';
 
-const profile = z.strictObject({ alias: z.string().regex(/^[\w.-]{1,80}$/), model: z.string().min(1).max(200),
-  base_url: z.url(), key_env: z.string().regex(/^[A-Z_][A-Z0-9_]*$/), evidence_worktrees: z.array(z.string()).default([]) });
-const config = z.strictObject({ roles: z.partialRecord(z.enum(['analysis','review','documentation']), profile) });
 const instructions = {
   review: 'Independently review the facts. Identify uncertainties and propose verification steps.',
   analysis: 'Analyze the question using the supplied facts. Clearly label hypotheses.',
+  development: 'Propose the requested implementation or patch. The local developer applies and verifies it.',
+  testing: 'Derive local test cases and expected results from the requirements. Clearly separate recommendations from observed results.',
   documentation: 'Document verified facts and reproducible verification steps. Label pending checks.'
 };
 
-export function configuredSecrets(dir: string): string[] {
-  try {
-    const settings = config.parse(JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8')));
-    return Object.values(settings.roles).flatMap(p => process.env[p.key_env] || []);
-  } catch { return []; }
-}
-
 export function selectProvider(dir: string, input: Delegate, root: string) {
-  let settings;
-  try { settings = config.parse(JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8'))); }
-  catch { throw new Fault('provider_unconfigured', 'Supply a valid local config.json with the requested role.'); }
-  const p = settings.roles[input.role];
-  if (!p) throw new Fault('provider_unconfigured', 'Configure this role in local config.json.');
+  const p = resolveProfile(dir, input);
   const key = process.env[p.key_env];
-  const secrets = key ? [key] : [];
+  const secrets = p.secrets;
   guard(input, 'input', secrets);
+  guard(p.selectors, 'selectors', secrets);
   guard([p.model, p.alias, p.base_url], 'profile', secrets);
   const url = new URL(p.base_url);
   const local = ['localhost','127.0.0.1','[::1]'].includes(url.hostname);
@@ -45,7 +33,7 @@ export function selectProvider(dir: string, input: Delegate, root: string) {
   ] };
   guard(body, 'outbound', secrets);
   const baseURL = url.href.replace(/\/+$/, '');
-  return { alias: p.alias, model: p.model, baseURL, keyEnv: p.key_env, body, secrets,
+  return { alias: p.alias, model: p.model, selectors: p.selectors, baseURL, keyEnv: p.key_env, body, secrets,
     client() {
       if (!key) throw new Fault('missing_key', 'Set the key environment variable configured for this role.');
       return new OpenAI({ baseURL, apiKey: key, adminAPIKey: null, organization: null, project: null,

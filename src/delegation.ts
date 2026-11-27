@@ -6,6 +6,7 @@ import { selectProvider } from './provider.js';
 import { callView, effectiveStatus } from './tasks.js';
 import { Fault, fingerprint, guard } from './protection.js';
 
+
 export async function delegateModel(db: DatabaseSync, dir: string, input: Delegate) {
   guard(input);
   const { task_id, step_id, retry_of_call_id: parent, user_authorization: authorization, ...fields } = input;
@@ -14,7 +15,10 @@ export async function delegateModel(db: DatabaseSync, dir: string, input: Delega
   const step = db.prepare(`SELECT t.snapshot,s.kind FROM steps s JOIN tasks t ON t.id=s.task_id
     WHERE s.id=? AND s.task_id=?`).get(step_id, task_id);
   if (step?.kind !== 'model') throw new Fault('invalid_step', 'Use a model step belonging to this task.');
-  const p = selectProvider(dir, input, JSON.parse(String(step.snapshot)).root);
+  // Replays inherit the actual selection made on this step, even after defaults change.
+  const previous = db.prepare('SELECT original_input FROM calls WHERE step_id=? ORDER BY attempt_no DESC LIMIT 1').get(step_id);
+  const pinned = previous ? JSON.parse(String(previous.original_input)) as Delegate : undefined;
+  const p = selectProvider(dir, { ...input, provider: input.provider ?? pinned?.provider, model: input.model ?? pinned?.model }, JSON.parse(String(step.snapshot)).root);
   const hash = fingerprint([task_id, step_id, fields.role, p.alias, p.baseURL, p.keyEnv, p.body]);
   const byId = (id: string) => db.prepare('SELECT * FROM calls WHERE id=?').get(id);
 
@@ -41,7 +45,7 @@ export async function delegateModel(db: DatabaseSync, dir: string, input: Delega
     const id = randomUUID();
     db.prepare(`INSERT INTO calls(id,task_id,step_id,input_hash,role,endpoint,model,summary,original_input,status,owner,attempt_no,retry_of_call_id,started)
       VALUES(?,?,?,?,?,?,?,?,?,'running',?,?,?,?)`).run(id, task_id, step_id, hash, fields.role, p.alias, p.model, fields.goal,
-        JSON.stringify({ task_id, step_id, ...fields }), process.pid, attempt, parent ?? null, Date.now());
+        JSON.stringify({ task_id, step_id, ...fields, ...p.selectors }), process.pid, attempt, parent ?? null, Date.now());
     if (parent) db.prepare(`INSERT INTO events(id,task_id,step_id,input_hash,category,summary,evidence,result)
       VALUES(?,?,?,?,'retry_authorized',?,'[]',?)`).run(randomUUID(), task_id, step_id, hash, authorization!, JSON.stringify({ parent, call_id: id }));
     return { id, client };
