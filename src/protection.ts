@@ -6,7 +6,7 @@ export class Fault extends Error {
 
 const rules: [string, RegExp][] = [
   ['private_key', /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----/i],
-  ['provider_token', /(?:\bsk-[\w-]{12,}|\b(?:gh[pousr]_|github_pat_|xox[baprs]-)[\w-]{10,}|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b)/],
+  ['provider_token', /(?:\b(?:sk-|(?:oc|lc)_sk_)[\w-]{12,}|\b(?:gh[pousr]_|github_pat_|xox[baprs]-)[\w-]{10,}|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b)/],
   ['auth_header', /\b(?:Bearer|Basic)\s+[A-Za-z0-9_+/.=~-]{6,}/i],
   ['credential_assignment', /(?:["']?\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|passwd|client[_-]?secret|secret[_-]?key|authorization|cookie|set-cookie)\b["']?\s*[:=]\s*["']?)(?!\[REDACTED\](?:["'\s,;}]|$))[^\s"',;}{]+/i],
   ['url_credentials', /[a-z][a-z+.-]*:\/\/[^\s/@]+:[^\s/@]+@/i],
