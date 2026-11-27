@@ -8,6 +8,9 @@ export const role = z.enum(['analysis', 'development', 'testing', 'documentation
 export const binding = z.strictObject({ source: z.enum(['cockpit','cc-switch','cc-switch-dsh']), provider: key, model: key,
   reasoning_effort: z.enum(['low','high','max']).optional() });
 export const roleMap = z.partialRecord(role, binding);
+export const workflow = z.strictObject({ title: text, goal: text, worktree: text, idempotency_key: key,
+  stages: z.array(role).min(1).max(5).refine(xs => new Set(xs).size === xs.length, 'Use each role once.'),
+  overrides: roleMap.optional() });
 export type Binding = z.infer<typeof binding>;
 export type Role = z.infer<typeof role>;
 export const create = z.strictObject({
@@ -17,7 +20,7 @@ export const progress = z.strictObject({
   task_id: z.uuid(), step_id: z.uuid(), idempotency_key: key,
   action: z.enum(['note', 'complete_local', 'follow_up', 'close_task']),
   category: z.enum(['verified', 'observation', 'decision', 'open_question']), summary: text,
-  evidence: list, next_step: step.optional()
+  evidence: list, next_step: step.optional(), execution: z.strictObject({ command: text, exit_code: z.int(), summary: text }).optional()
 });
 export const delegate = z.strictObject({
   task_id: z.uuid(), step_id: z.uuid(), role,
