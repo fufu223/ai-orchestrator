@@ -1,0 +1,78 @@
+import { randomUUID } from 'node:crypto';
+import type { DatabaseSync } from 'node:sqlite';
+import type { Delegate } from './contract.js';
+import { transaction } from './database.js';
+import { selectProvider } from './provider.js';
+import { callView, effectiveStatus } from './tasks.js';
+import { Fault, fingerprint, guard } from './protection.js';
+
+export async function delegateModel(db: DatabaseSync, dir: string, input: Delegate) {
+  guard(input);
+  const { task_id, step_id, retry_of_call_id: parent, user_authorization: authorization, ...fields } = input;
+  if ((parent && authorization !== `RETRY ${parent}`) || (!parent && authorization))
+    throw new Fault('authorization_required', 'Obtain explicit user authorization for this call ID: RETRY <call_id>.');
+  const step = db.prepare(`SELECT t.snapshot,s.kind FROM steps s JOIN tasks t ON t.id=s.task_id
+    WHERE s.id=? AND s.task_id=?`).get(step_id, task_id);
+  if (step?.kind !== 'model') throw new Fault('invalid_step', 'Use a model step belonging to this task.');
+  const p = selectProvider(dir, input, JSON.parse(String(step.snapshot)).root);
+  const hash = fingerprint([task_id, step_id, fields.role, p.alias, p.baseURL, p.keyEnv, p.body]);
+  const byId = (id: string) => db.prepare('SELECT * FROM calls WHERE id=?').get(id);
+
+  const claim = transaction(db, () => {
+    let attempt = 1;
+    if (parent) {
+      const original = byId(parent);
+      if (!original || original.input_hash !== hash || effectiveStatus(original) !== 'unknown')
+        throw new Fault('invalid_retry', 'Retry requires the original unknown call, same task, step, profile and outbound content.');
+      const child = db.prepare('SELECT * FROM calls WHERE retry_of_call_id=?').get(parent);
+      if (child) return { cached: callView(child) };
+      db.prepare("UPDATE calls SET status='unknown' WHERE id=?").run(parent);
+      attempt = Number(original.attempt_no) + 1;
+    } else {
+      const latest = db.prepare('SELECT * FROM calls WHERE step_id=? ORDER BY attempt_no DESC LIMIT 1').get(step_id);
+      if (latest) {
+        if (latest.input_hash !== hash) throw new Fault('step_conflict', 'This model step already has a different request.');
+        return { cached: callView(latest) };
+      }
+      const claimed = db.prepare("UPDATE steps SET status='claimed' WHERE id=? AND task_id=? AND status='pending'").run(step_id, task_id);
+      if (!claimed.changes) throw new Fault('step_conflict', 'Step is no longer pending.');
+    }
+    const client = p.client();
+    const id = randomUUID();
+    db.prepare(`INSERT INTO calls(id,task_id,step_id,input_hash,role,endpoint,model,summary,original_input,status,owner,attempt_no,retry_of_call_id,started)
+      VALUES(?,?,?,?,?,?,?,?,?,'running',?,?,?,?)`).run(id, task_id, step_id, hash, fields.role, p.alias, p.model, fields.goal,
+        JSON.stringify({ task_id, step_id, ...fields }), process.pid, attempt, parent ?? null, Date.now());
+    if (parent) db.prepare(`INSERT INTO events(id,task_id,step_id,input_hash,category,summary,evidence,result)
+      VALUES(?,?,?,?,'retry_authorized',?,'[]',?)`).run(randomUUID(), task_id, step_id, hash, authorization!, JSON.stringify({ parent, call_id: id }));
+    return { id, client };
+  });
+  if (claim.cached) return claim.cached;
+  const started = Date.now();
+  let result: string;
+  let usage = null;
+  try {
+    const reply = await claim.client.chat.completions.create(p.body);
+    const content = reply.choices?.[0]?.message?.content;
+    if (typeof content !== 'string' || !content.trim() || content.length > 200000)
+      throw new Fault('unusable_response', 'Model response empty or too large.');
+    guard(content, 'response.content', p.secrets);
+    result = content;
+    if (reply.usage) {
+      const { prompt_tokens, completion_tokens, total_tokens } = reply.usage;
+      if ([prompt_tokens, completion_tokens, total_tokens].every(n => Number.isSafeInteger(n) && n >= 0))
+        usage = JSON.stringify({ prompt_tokens, completion_tokens, total_tokens });
+    }
+  } catch (err) {
+    // Provider errors can contain a complete request or response. Persist only safe diagnostics.
+    const diagnostic = err instanceof Fault ? { code: err.code, field: err.field, rule: err.rule, message: err.message }
+      : { code: 'upstream_error', message: 'No usable response. Verify endpoint, credentials and provider status.' };
+    db.prepare("UPDATE calls SET status='unknown',elapsed_ms=?,diagnostic=? WHERE id=? AND status='running'")
+      .run(Date.now() - started, JSON.stringify(diagnostic), claim.id);
+    return callView(byId(claim.id)!);
+  }
+  return transaction(db, () => {
+    db.prepare("UPDATE calls SET status='done',result=?,usage=?,elapsed_ms=? WHERE id=?").run(result, usage, Date.now() - started, claim.id);
+    db.prepare("UPDATE steps SET status='done' WHERE id=?").run(step_id);
+    return callView(byId(claim.id)!);
+  });
+}

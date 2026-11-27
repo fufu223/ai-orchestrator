@@ -1,0 +1,11 @@
+{
+  "roles": {
+    "review": {
+      "alias": "review-provider",
+      "model": "your-review-model",
+      "base_url": "https://models.example.invalid/v1",
+      "key_env": "AI_ORCHESTRATOR_REVIEW_KEY",
+      "evidence_worktrees": []
+    }
+  }
+}

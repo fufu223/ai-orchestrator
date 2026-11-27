@@ -1,0 +1,24 @@
+import { z } from 'zod';
+
+const text = z.string().trim().min(1).max(16000);
+const key = z.string().trim().min(1).max(160);
+const list = z.array(text).max(32).default([]);
+const step = z.strictObject({ kind: z.enum(['local', 'model']), description: text });
+export const create = z.strictObject({
+  title: text, goal: text, worktree: text, first_step: step, idempotency_key: key.optional()
+});
+export const progress = z.strictObject({
+  task_id: z.uuid(), step_id: z.uuid(), idempotency_key: key,
+  action: z.enum(['note', 'complete_local', 'follow_up', 'close_task']),
+  category: z.enum(['verified', 'observation', 'decision', 'open_question']), summary: text,
+  evidence: list, next_step: step.optional()
+});
+export const delegate = z.strictObject({
+  task_id: z.uuid(), step_id: z.uuid(), role: z.enum(['analysis', 'review', 'documentation']),
+  goal: text, constraints: list, facts: list, question: text, evidence: list,
+  retry_of_call_id: z.uuid().optional(), user_authorization: text.optional()
+});
+export const resume = z.strictObject({ task_id: z.uuid() });
+export type Create = z.infer<typeof create>;
+export type Progress = z.infer<typeof progress>;
+export type Delegate = z.infer<typeof delegate>;

@@ -1,0 +1,48 @@
+import { DatabaseSync } from 'node:sqlite';
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+
+export function transaction<T>(db: DatabaseSync, fn: () => T, write = true): T {
+  db.exec(write ? 'BEGIN IMMEDIATE' : 'BEGIN');
+  try { const result = fn(); db.exec('COMMIT'); return result; }
+  catch (err) { db.exec('ROLLBACK'); throw err; }
+}
+
+export function openStore(dir: string) {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const db = new DatabaseSync(join(dir, 'tasks.sqlite'));
+  db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL');
+  transaction(db, () => {
+    const version = db.prepare('PRAGMA user_version').get()!.user_version;
+    if (version === 1) return;
+    if (version !== 0) throw new Error('Unsupported database version');
+    db.exec(`
+      CREATE TABLE tasks (
+        id TEXT PRIMARY KEY, title TEXT NOT NULL, goal TEXT NOT NULL, snapshot TEXT NOT NULL,
+        create_key TEXT UNIQUE, input_hash TEXT NOT NULL, closed INTEGER NOT NULL DEFAULT 0
+      ) STRICT;
+      CREATE TABLE steps (
+        id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), seq INTEGER NOT NULL,
+        kind TEXT NOT NULL CHECK(kind IN ('local','model')), description TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','claimed','done')),
+        UNIQUE(task_id, id), UNIQUE(task_id, seq)
+      ) STRICT;
+      CREATE TABLE calls (
+        id TEXT PRIMARY KEY, task_id TEXT NOT NULL, step_id TEXT NOT NULL, input_hash TEXT NOT NULL,
+        role TEXT NOT NULL, endpoint TEXT NOT NULL, model TEXT NOT NULL, summary TEXT NOT NULL, original_input TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('running','unknown','done')), owner INTEGER NOT NULL,
+        attempt_no INTEGER NOT NULL, retry_of_call_id TEXT UNIQUE REFERENCES calls(id),
+        started INTEGER NOT NULL, elapsed_ms INTEGER, result TEXT, usage TEXT, diagnostic TEXT,
+        UNIQUE(step_id,attempt_no), FOREIGN KEY(task_id, step_id) REFERENCES steps(task_id,id)
+      ) STRICT;
+      CREATE TABLE events (
+        id TEXT PRIMARY KEY, task_id TEXT NOT NULL, step_id TEXT NOT NULL, idempotency_key TEXT,
+        input_hash TEXT NOT NULL, category TEXT NOT NULL, summary TEXT NOT NULL, evidence TEXT NOT NULL,
+        result TEXT NOT NULL, created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(task_id,idempotency_key), FOREIGN KEY(task_id,step_id) REFERENCES steps(task_id,id)
+      ) STRICT;
+      PRAGMA user_version=1;
+    `);
+  });
+  return db;
+}
