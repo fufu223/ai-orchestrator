@@ -8,6 +8,18 @@ import { Fault, fingerprint, guard } from './protection.js';
 import { advanceWorkflow } from './workflow.js';
 import type { Binding } from './contract.js';
 
+function providerHint(err: unknown) {
+  if (!(err instanceof Error)) return undefined;
+  // Record only a local classification, since an upstream message can echo the request.
+  const message = err.message;
+  if (/x-opencode-session|session (?:id|header).*(?:required|missing)/i.test(message)) return 'session_header';
+  if (/user.agent|unsupported client/i.test(message)) return 'client_identity';
+  if (/privacy|allowed regions|global region/i.test(message)) return 'workspace_privacy';
+  if (/EntitlementError|subscription required/i.test(message)) return 'subscription';
+  if (/usage limit|quota exceeded/i.test(message)) return 'usage_limit';
+  if (/stream(?:ing)?.*(?:required|true)|only.*streaming/i.test(message)) return 'streaming_required';
+  return undefined;
+}
 
 export async function delegateModel(db: DatabaseSync, dir: string, input: Delegate) {
   guard(input);
@@ -73,8 +85,10 @@ export async function delegateModel(db: DatabaseSync, dir: string, input: Delega
     }
   } catch (err) {
     // Provider errors can contain a complete request or response. Persist only safe diagnostics.
+    const status = err && typeof err === 'object' && 'status' in err ? err.status : undefined;
     const diagnostic = err instanceof Fault ? { code: err.code, field: err.field, rule: err.rule, message: err.message }
-      : { code: 'upstream_error', message: 'No usable response. Verify endpoint, credentials and provider status.' };
+      : { code: 'upstream_error', ...(typeof status === 'number' && Number.isInteger(status) ? { http_status: status } : {}),
+        hint: providerHint(err), message: 'No usable response. Verify endpoint, credentials and provider status.' };
     db.prepare("UPDATE calls SET status='unknown',elapsed_ms=?,diagnostic=? WHERE id=? AND status='running'")
       .run(Date.now() - started, JSON.stringify(diagnostic), claim.id);
     return callView(byId(claim.id)!);
