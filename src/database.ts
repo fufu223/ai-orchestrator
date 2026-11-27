@@ -14,9 +14,9 @@ export function openStore(dir: string) {
   db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL');
   transaction(db, () => {
     const version = db.prepare('PRAGMA user_version').get()!.user_version;
-    if (version === 1) return;
-    if (version !== 0) throw new Error('Unsupported database version');
-    db.exec(`
+    if (version === 2) return;
+    if (version !== 0 && version !== 1) throw new Error('Unsupported database version');
+    if (version === 0) db.exec(`
       CREATE TABLE tasks (
         id TEXT PRIMARY KEY, title TEXT NOT NULL, goal TEXT NOT NULL, snapshot TEXT NOT NULL,
         create_key TEXT UNIQUE, input_hash TEXT NOT NULL, closed INTEGER NOT NULL DEFAULT 0
@@ -43,6 +43,10 @@ export function openStore(dir: string) {
       ) STRICT;
       PRAGMA user_version=1;
     `);
+    db.exec(`ALTER TABLE tasks ADD COLUMN workflow TEXT;
+      ALTER TABLE steps ADD COLUMN phase TEXT;
+      ALTER TABLE steps ADD COLUMN assignment TEXT;
+      PRAGMA user_version=2;`);
   });
   return db;
 }
