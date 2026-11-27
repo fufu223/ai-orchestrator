@@ -5,6 +5,11 @@ const key = z.string().trim().min(1).max(160);
 const list = z.array(text).max(32).default([]);
 const step = z.strictObject({ kind: z.enum(['local', 'model']), description: text });
 export const role = z.enum(['analysis', 'development', 'testing', 'documentation', 'review']);
+export const binding = z.strictObject({ source: z.enum(['cockpit','cc-switch','cc-switch-dsh']), provider: key, model: key,
+  reasoning_effort: z.enum(['low','high','max']).optional() });
+export const roleMap = z.partialRecord(role, binding);
+export type Binding = z.infer<typeof binding>;
+export type Role = z.infer<typeof role>;
 export const create = z.strictObject({
   title: text, goal: text, worktree: text, first_step: step, idempotency_key: key.optional()
 });
