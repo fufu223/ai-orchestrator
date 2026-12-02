@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>AI Orchestrator · 任务监控</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <svg class="logo" viewBox="0 0 24 24" aria-hidden="true">
+      <rect x="3" y="3" width="7" height="7" rx="1.5" fill="currentColor" opacity=".9"/>
+      <rect x="14" y="3" width="7" height="7" rx="1.5" fill="currentColor" opacity=".35"/>
+      <rect x="3" y="14" width="7" height="7" rx="1.5" fill="currentColor" opacity=".35"/>
+      <rect x="14" y="14" width="7" height="7" rx="1.5" fill="currentColor" opacity=".9"/>
+    </svg>
+    <div class="brand-text">
+      <strong>AI Orchestrator</strong>
+      <span>任务监控</span>
+    </div>
+  </div>
+  <div class="top-actions">
+    <span id="sync-state" class="sync is-pending"><span class="sync-dot"></span><span id="sync-text">连接中…</span></span>
+    <label class="switch" title="每 3 秒读取一次本机 SQLite">
+      <input id="auto-refresh" type="checkbox" checked>
+      <span>自动刷新</span>
+    </label>
+    <button id="refresh-now" class="ghost-button" type="button" title="立即刷新">刷新</button>
+  </div>
+</header>
+
+<main class="layout">
+  <aside class="sidebar" aria-label="任务列表">
+    <div class="sidebar-head">
+      <div class="sidebar-title">
+        <h1>任务</h1>
+        <span id="task-total" class="count">0</span>
+      </div>
+      <div id="filters" class="filters" role="tablist" aria-label="状态筛选"></div>
+      <label class="search">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/></svg>
+        <input id="search" type="search" placeholder="搜索标题 / 目标 / 任务号" autocomplete="off" spellcheck="false">
+      </label>
+    </div>
+    <div id="task-list" class="task-list" role="list"></div>
+  </aside>
+
+  <section id="detail" class="detail" aria-live="polite" aria-label="任务详情"></section>
+</main>
+
+<script type="module" src="/app.js"></script>
+</body>
+</html>

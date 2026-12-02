@@ -5,7 +5,7 @@ const key = z.string().trim().min(1).max(160);
 const list = z.array(text).max(32).default([]);
 const step = z.strictObject({ kind: z.enum(['local', 'model']), description: text });
 export const role = z.enum(['analysis', 'development', 'testing', 'documentation', 'review']);
-export const binding = z.strictObject({ source: z.enum(['cockpit','cc-switch','cc-switch-dsh']), provider: key, model: key,
+export const binding = z.strictObject({ source: z.literal('local'), provider: key, model: key,
   reasoning_effort: z.enum(['low','high','max']).optional() });
 export const roleMap = z.partialRecord(role, binding);
 export const workflow = z.strictObject({ title: text, goal: text, worktree: text, idempotency_key: key,
@@ -30,6 +30,19 @@ export const delegate = z.strictObject({
   retry_of_call_id: z.uuid().optional(), user_authorization: text.optional()
 });
 export const resume = z.strictObject({ task_id: z.uuid() });
+export const submit = z.strictObject({
+  title: text, goal: text, worktree: text, constraints: list, acceptance_criteria: list,
+  mode: z.enum(['read_only', 'workspace_write']).default('read_only'), idempotency_key: key
+});
+export const resolve = z.strictObject({ task_id: z.uuid(), action: z.enum(['resume', 'retry_call']),
+  call_id: z.uuid().optional(), user_authorization: text.optional() }).superRefine((value, ctx) => {
+  for (const field of ['call_id', 'user_authorization'] as const) {
+    if (Boolean(value[field]) !== (value.action === 'retry_call'))
+      ctx.addIssue({ code: 'custom', path: [field], message: 'Required only for retry_call.' });
+  }
+});
+export type Submit = z.infer<typeof submit>;
+export type Resolution = z.infer<typeof resolve>;
 export type Create = z.infer<typeof create>;
 export type Progress = z.infer<typeof progress>;
 export type Delegate = z.infer<typeof delegate>;

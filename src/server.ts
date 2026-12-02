@@ -1,5 +1,3 @@
-import { homedir } from 'node:os';
-import { join } from 'node:path';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema, ListResourcesRequestSchema, ReadResourceRequestSchema, McpError, ErrorCode, type Tool } from '@modelcontextprotocol/sdk/types.js';
@@ -8,14 +6,17 @@ import * as schema from './contract.js';
 import { openStore } from './database.js';
 import { delegateModel } from './delegation.js';
 import { Fault, guard } from './protection.js';
-import { configuredSecrets, listCatalog } from './catalog.js';
+import { configHome, configuredSecrets, listCatalog } from './catalog.js';
 import { createTask, recordProgress, resumeTask } from './tasks.js';
 import { startWorkflow } from './workflow.js';
-import { managedCatalog } from './managed.js';
+import { automationView, resolveTask, submitTask } from './automation.js';
+import { startWebServer, type WebServer } from './web/server.js';
 
-const dir = process.env.AI_ORCHESTRATOR_HOME || join(process.env.LOCALAPPDATA || join(homedir(), '.local', 'share'), 'ai-orchestrator');
+const dir = configHome();
 const tools = [
-  ['start_workflow', 'Split a project task into selected role stages in execution order. Pins provider/model assignments from the worktree role file plus optional per-task overrides. Resume for the current step and hand off relevant facts from prior results. Record actual test execution for run_tests.', schema.workflow],
+  ['submit_task', 'Use for natural-language requests to implement a feature, fix a bug, investigate a project issue, add tests, or produce project documentation. Submit the user’s goal, constraints, and acceptance criteria once. The orchestrator chooses the roles and its worker executes the task. Use read_only for investigation and workspace_write only when the user requests changes. Report the task ID and actual status, including any missing configuration.', schema.submit],
+  ['resolve_task', 'Resume after resolving missing configuration or authorize a single retry for the exact unknown call. For retry obtain explicit human consent for RETRY <call_id>. Never invent consent.', schema.resolve],
+  ['start_workflow', 'Split a project task into selected role stages in execution order. Pins provider/model assignments from local config.json plus optional per-task overrides. Resume for the current step and hand off relevant facts from prior results. Record actual test execution for run_tests.', schema.workflow],
   ['create_task', 'Create a local task and first step atomically. Reuse the same key if the response is lost.', schema.create],
   ['record_progress', 'Record local evidence or decisions with a stable event key. Only complete_local or follow_up can create a next step.', schema.progress],
   ['delegate_model', 'Use the role default unless the user selects a model or provider. Read orchestrator://models to see configured choices. Evidence requires project approval. For unknown calls obtain explicit human consent for RETRY <call_id> before passing user_authorization and retry_of_call_id. Never invent consent.', schema.delegate],
@@ -26,10 +27,8 @@ async function main() {
   const db = openStore(dir);
   const server = new Server({ name: 'ai-orchestrator', version: '1.0.0' }, { capabilities: { tools: {}, resources: {} } });
   const resource = { uri: 'orchestrator://models', name: 'Configured providers, models and defaults', mimeType: 'application/json' };
-  const managers = { ...resource, uri: 'orchestrator://managers', name: 'Cockpit and CC Switch provider/model choices' };
-  server.setRequestHandler(ListResourcesRequestSchema, () => ({ resources: [resource, managers] }));
+  server.setRequestHandler(ListResourcesRequestSchema, () => ({ resources: [resource] }));
   server.setRequestHandler(ReadResourceRequestSchema, ({ params }) => {
-    if (params.uri === managers.uri) return { contents: [{ ...managers, text: JSON.stringify(managedCatalog()) }] };
     if (params.uri !== resource.uri) throw new McpError(ErrorCode.InvalidParams, 'Unknown resource.');
     return { contents: [{ uri: resource.uri, mimeType: resource.mimeType, text: JSON.stringify(listCatalog(dir)) }] };
   });
@@ -43,12 +42,27 @@ async function main() {
         return input;
       }
       let result;
+      function manual(task: string) {
+        if (automationView(db, task)) throw new Fault('automation_managed', 'Use resume_task or resolve_task for automatic tasks.');
+      }
       switch (params.name) {
-        case 'start_workflow': result = startWorkflow(db, parse(schema.workflow)); break;
+        case 'submit_task': result = submitTask(db, dir, parse(schema.submit)); break;
+        case 'resolve_task': result = resolveTask(db, parse(schema.resolve)); break;
+        case 'start_workflow': result = startWorkflow(db, dir, parse(schema.workflow)); break;
         case 'create_task': result = createTask(db, parse(schema.create)); break;
-        case 'record_progress': result = recordProgress(db, parse(schema.progress)); break;
-        case 'delegate_model': result = await delegateModel(db, dir, parse(schema.delegate)); break;
-        case 'resume_task': result = resumeTask(db, schema.resume.parse(params.arguments).task_id); break;
+        case 'record_progress': {
+          const input = parse(schema.progress); manual(input.task_id); result = recordProgress(db, input); break;
+        }
+        case 'delegate_model': {
+          const input = parse(schema.delegate); manual(input.task_id); result = await delegateModel(db, dir, input); break;
+        }
+        case 'resume_task': {
+          const { task_id } = schema.resume.parse(params.arguments);
+          const data = resumeTask(db, task_id);
+          const automatic = automationView(db, task_id);
+          result = automatic ? { ...data, automatic } : data;
+          break;
+        }
         default: throw new Fault('unknown_tool', 'Unknown tool name.');
       }
       return { content: [{ type: 'text', text: JSON.stringify(result) }] };
@@ -60,6 +74,22 @@ async function main() {
     }
   });
   await server.connect(new StdioServerTransport());
+  if (process.env.AI_ORCHESTRATOR_WEB === '1') {
+    const rawPort = process.env.AI_ORCHESTRATOR_WEB_PORT;
+    const port = rawPort === undefined || rawPort.trim() === '' ? 8787 : Number(rawPort);
+    const chosen = Number.isInteger(port) && port >= 0 && port <= 65535 ? port : 8787;
+    try {
+      const monitor: WebServer = await startWebServer(db, dir, {
+        port: chosen,
+        log: message => process.stderr.write(`${message}\n`)
+      });
+      process.stderr.write(`AI Orchestrator monitor: ${monitor.url}\n`);
+      server.onclose = () => { void monitor.close(); };
+    } catch (error) {
+      // MCP STDIO is the primary transport: a busy monitor port must not interrupt it.
+      process.stderr.write(`AI Orchestrator monitor unavailable: ${(error as Error).message}\n`);
+    }
+  }
 }
 
 main().catch(() => { process.stderr.write('AI Orchestrator startup failed. Check Node 24 and local storage.\n'); process.exitCode = 1; });

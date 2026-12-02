@@ -28,8 +28,8 @@ AI Orchestrator 是本机 Codex 的多模型任务编排器。它通过 MCP STDI
 
 ### 本地隔离与验证
 
-- `workspace_write` 使用任务专属 detached checkout，不直接改动用户当前分支（V1 预留）。
-- 本地 Runner 支持受信任命令与 Docker 沙箱：关闭网络、只读根文件系统、丢弃 capabilities，并限制进程数与内存（V1 预留）。
+- `workspace_write` 使用任务专属 detached checkout（`AI_ORCHESTRATOR_HOME/checkouts`），不直接改动用户当前分支。
+- 本地 Runner 支持受信任命令与 Docker 沙箱：关闭网络、只读根文件系统、丢弃 capabilities，并限制进程数与内存；需要在该工作树的 `runners.json` 中配置。
 
 ### 敏感信息保护
 
@@ -43,12 +43,14 @@ AI Orchestrator 是本机 Codex 的多模型任务编排器。它通过 MCP STDI
 | Codex 与 MCP Server | 通过 STDIO 建档、恢复任务、记录进度和委派模型 | 当前可用 |
 | 本机 SQLite | 持久化任务、步骤、事件与模型调用，使用 WAL、外键和短事务 | 当前可用 |
 | 手动工作流 | `start_workflow` 固定阶段，Codex 在本地执行应用补丁、测试和写文档 | 当前可用 |
-| 远程模型 API | OpenAI 兼容端点，按角色或默认项解析供应商与模型 | 当前可用（手动） |
-| JEV 决策层 | 任务分类、复杂度评估、工作流选择与确认判断，输出 Choice、Score 与结构化结果 | V1 预留 |
-| Worker 执行 | 独立进程原子领取 step，调用模型并记录结果 | V1 预留 |
-| Git checkout 与 Runner | detached checkout 隔离工作区，本地检查与 Docker 测试 | V1 预留 |
+| 自动工作流 | `submit_task` 调用 JEV 选择角色，Worker 依次执行模型步骤与本地步骤 | 当前可用（需配置 router、角色模型与 Worker） |
+| 远程模型 API | OpenAI 兼容端点，按角色或默认项解析供应商与模型 | 当前可用 |
+| JEV 决策层 | 任务角色评分、工作流选择与本地模型路由 | 当前可用（仅输出角色评分与选择结果） |
+| Worker 执行 | 独立进程原子领取 step，调用模型并记录结果 | 当前可用（`npm run worker`） |
+| Git checkout 与 Runner | detached checkout 隔离工作区，本地检查与 Docker 测试 | 当前可用（需配置 `runners.json`） |
+| Web 任务监控 | 只读查看任务生命周期、决策与路由、Worker 执行与异常 | 当前可用（`npm run web`） |
 
-当前 `main` 分支以手动工作流为主；JEV 决策层、Worker、detached checkout 与 Docker Runner 属于 V1 目标架构，代码在开发分支中。模型请求在事务外执行，已完成的调用会复用结果，避免重复计费。
+模型请求在事务外执行，已完成的调用会复用结果，避免重复计费。自动工作流在 JEV 决策失败、配置缺失或本地验证失败时会暂停并记录明确原因，可用 `resolve_task` 恢复。
 
 ## 环境要求
 
@@ -74,11 +76,46 @@ codex mcp get ai-orchestrator
 | `npm.cmd run build` | 编译 TypeScript 到 `dist/` |
 | `npm.cmd test` | 编译并运行 `test/*.test.mjs` |
 | `npm.cmd start` | 启动 MCP Server，通常由 Codex 拉起 |
-| `npm.cmd run roles -- list` | 列出手动模式可选的供应商与模型 |
-| `npm.cmd run setup -- install` | 注册 MCP 并生成本机配置模板（V1 预留，开发分支） |
-| `npm.cmd run worker` | 启动自动工作流 Worker（V1 预留，开发分支） |
+| `npm.cmd run web` | 启动只读 Web 任务监控，默认 `http://127.0.0.1:8787` |
+| `npm.cmd run setup -- install` | 注册 MCP 并生成本机配置模板 |
+| `npm.cmd run setup -- configure` / `check` | 生成或检查本机模型配置 |
+| `npm.cmd run worker` | 启动自动工作流 Worker（`--once` 只处理一轮） |
 
 在已初始化 Git 且有初始提交的业务项目中，把[项目会话指令](examples/project-instructions.md)加入 `AGENTS.md`。重启 Codex 后，新会话即可使用注册好的工具。基础建档与恢复只需要本机 MCP，不依赖远程服务。
+
+## Web 任务监控
+
+监控页是同一项目内的只读本地页面，直接读取 MCP Server 与 Worker 共用的 SQLite，不写业务数据，也不改变任务生命周期。
+
+```powershell
+npm.cmd run build
+npm.cmd run web
+# AI Orchestrator monitor: http://127.0.0.1:8787
+```
+
+- **默认地址**：`http://127.0.0.1:8787`，只监听回环地址；用 `AI_ORCHESTRATOR_WEB_PORT` 改端口，用 `AI_ORCHESTRATOR_HOME` 指向其他任务库。
+- **Node 版本**：项目要求 Node 24。若启动报 `No such built-in module: node:sqlite`，说明当前终端的 `node` 版本过低（`npm.cmd` 会优先使用自身目录的 node）。改用 Node 24 打开新终端，或临时把 Node 24 放到 PATH 前面：
+
+  ```powershell
+  $env:PATH = '<Node24 安装目录>;' + $env:PATH
+  npm.cmd run web
+  ```
+
+  也可以直接运行 `<Node24 安装目录>\node.exe dist\web\cli.js`。
+- **独立进程**：`npm.cmd run web` 启动独立 HTTP 服务，`Ctrl+C` 关闭；与 Codex 拉起的 MCP Server 进程互不影响。
+- **嵌入 MCP 进程（可选）**：设置 `AI_ORCHESTRATOR_WEB=1` 后再启动 MCP Server，会在同一进程启动监控；地址只写入 stderr，STDIO 仍只承载 MCP JSON-RPC。端口被占用时只记录 stderr，不中断 MCP。
+- **显示内容**：任务列表、状态筛选、搜索；任务详情中的生命周期时间线、JEV 角色评分与选择、固定模型路由、每次调用与本地执行、未知调用与重试记录、事件流。
+- **自动刷新**：列表与详情每 3 秒轮询一次，可关闭；页面隐藏时暂停轮询。
+- **安全边界**：仅 GET 接口；CSP、`nosniff`、禁止嵌入；不返回 config.json、API Key、完整请求体或原始模型输入；展示文本按已配置密钥与凭据规则脱敏。
+- **并发一致性**：独立连接同样启用 WAL、`busy_timeout` 与外键；多进程读取与 Worker 写入互不阻塞。数据库版本升级只新增 `tasks.created` 与查询索引，历史任务在升级时回填创建时间。
+
+监控页以数据库实际记录为准：JEV 只保存角色评分（noul）、选中角色和调整说明，本地没有任务类型、复杂度分级和选择理由字段，页面不会补造这些值；尚未执行的阶段只显示等待中。
+
+![任务列表与状态筛选](docs/monitor-list.png)
+
+![任务详情、JEV 决策与生命周期](docs/monitor-detail.png)
+
+![手动工作流的阶段与事件记录](docs/monitor-tracked.png)
 
 ## 目录结构
 
@@ -88,10 +125,12 @@ codex mcp get ai-orchestrator
 | `src/tasks.ts` `src/workflow.ts` | 任务建档、进度重放、阶段推进与恢复 |
 | `src/catalog.ts` `src/provider.ts` `src/delegation.ts` | 配置解析、端点校验与角色模型调用 |
 | `src/database.ts` `src/protection.ts` `src/worktree.ts` | SQLite 事务、敏感信息保护与工作树快照 |
-| `src/automation.ts` `src/jev.ts` `src/runner.ts` `src/worker.ts` `src/setup.ts` | 自动工作流、JEV 路由、本地执行、Worker 与安装命令（开发分支，V1 预留） |
-| `test/` | 验收测试与自动工作流测试 |
+| `src/automation.ts` `src/jev.ts` `src/runner.ts` `src/worker.ts` `src/setup.ts` | 自动工作流、JEV 路由、本地执行、Worker 与安装命令 |
+| `src/web/` | 只读监控 API、HTTP 服务与独立启动入口 |
+| `web/` | 监控页静态资源（HTML、CSS、原生 JS） |
+| `test/` | 验收测试、自动工作流测试与 Web 监控测试 |
 | `examples/` | 配置模板与项目交接规则 |
-| `docs/` | 架构图与文档资源 |
+| `docs/` | 架构图、监控页截图与文档资源 |
 | `dist/` | 编译产物，构建生成，不纳入版本库 |
 
 ## 配置
@@ -100,17 +139,19 @@ codex mcp get ai-orchestrator
 
 本机配置文件为 `%LOCALAPPDATA%\ai-orchestrator\config.json`；设置 `AI_ORCHESTRATOR_HOME` 后使用该目录中的 `config.json`。可用 `providers` 定义 OpenAI 兼容端点，用 `default` 选择 `供应商/模型`，并按需用 `roles` 覆盖默认项。参考[配置示例](examples/config.example.json)。
 
-```powershell
-npm.cmd run roles -- list
-npm.cmd run roles -- set '<项目绝对路径>' analysis cockpit <provider-id> <model-id>
-npm.cmd run roles -- show '<项目绝对路径>'
+```json
+{
+  "roles": {
+    "analysis": { "base_url": "https://provider.example.invalid/v1", "model": "your-model-id", "api_key": "" }
+  }
+}
 ```
 
-角色选择写入业务工作树的 `.ai-orchestrator.roles.json`，该文件已被忽略，不进入版本库。密钥建议放在环境变量中，并在 Codex 的 `config.toml` 通过 `env_vars` 转发变量名。
+密钥建议放在环境变量中，并在 Codex 的 `config.toml` 通过 `env_vars` 转发变量名。
 
-### 自动模式（V1 预留）
+### 自动模式
 
-在开发分支中，`config.json` 增加 `router` 与至少一个 `analysis` 角色；路由选中其他角色时补齐对应配置。
+在自动模式下，`config.json` 增加 `router` 与至少一个 `analysis` 角色；路由选中其他角色时补齐对应配置。
 
 ```json
 {
@@ -139,7 +180,7 @@ npm.cmd run roles -- show '<项目绝对路径>'
 
 开发模型返回补丁，Codex 本地检查并应用。测试模型设计用例，Codex 执行构建和测试，在 `run_tests` 步骤用 `record_progress` 记录 `execution`，包括命令、实际退出码和结果摘要。非零退出码会生成修复和重新测试步骤。文档模型返回草稿，本地写入并确认后结案。
 
-### 自动工作流（V1 预留）
+### 自动工作流
 
 `submit_task` 以幂等键提交任务，编排器先检查路由与分析模型，再调用 JEV 选择角色并将任务入队。Worker 领取任务后按角色阶段执行模型步骤与本地步骤，失败时最多自动修复并重测一次。配置缺失时任务暂停并返回 `configuration_required`，补齐后用 `resolve_task` 的 `resume` 继续；上游状态未知时需用户明确授权 `RETRY <call_id>`。
 
@@ -152,8 +193,8 @@ npm.cmd run roles -- show '<项目绝对路径>'
 | `record_progress` | 记录本地验证、决策和事件，并推进下一步 | 当前可用 |
 | `delegate_model` | 调用已配置的角色模型，证据默认不外发 | 当前可用 |
 | `resume_task` | 读取任务事实、事件、模型意见、未知调用、待办和工作树漂移 | 当前可用 |
-| `submit_task` | 提交自动任务并返回任务号与当前状态 | V1 预留 |
-| `resolve_task` | 补齐配置后恢复任务，或授权一次指定调用的重试 | V1 预留 |
+| `submit_task` | 提交自动任务并返回任务号与当前状态 | 当前可用 |
+| `resolve_task` | 补齐配置后恢复任务，或授权一次指定调用的重试 | 当前可用 |
 
 ## 验证与回归
 
@@ -163,7 +204,7 @@ npm.cmd run roles -- show '<项目绝对路径>'
 | 验收测试 | `npm.cmd test` |
 | Docker 用例 | `$env:AI_ORCHESTRATOR_TEST_DOCKER='<docker.exe 绝对路径>'; npm.cmd test` |
 
-`npm.cmd test` 先编译 TypeScript，再用独立 MCP 子进程、临时 Git 工作树、临时任务库和模拟 HTTP 端点验证幂等、进程竞争、断线恢复、敏感信息拦截与工作流推进。Docker 用例需要本机可用的 Docker CLI 与镜像，未配置时跳过。真实供应商的模型质量、权限与用量由单独的真实调用验收。
+`npm.cmd test` 先编译 TypeScript，再用独立 MCP 子进程、临时 Git 工作树、临时任务库和模拟 HTTP 端点验证幂等、进程竞争、断线恢复、敏感信息拦截与工作流推进；Web 监控测试覆盖 STDIO 与嵌入服务共存、真实任务时间线、未知调用、失败验证、实时更新、并发读写、重启持久化与 v4→v5 迁移。Docker 用例需要本机可用的 Docker CLI 与镜像，未配置时跳过。真实供应商的模型质量、权限与用量由单独的真实调用验收。
 
 ## 设计与协作
 

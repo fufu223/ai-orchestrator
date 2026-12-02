@@ -33,3 +33,15 @@ export function guard(value: unknown, field = 'input', extra: string[] = []): vo
 export function fingerprint(value: unknown) {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');
 }
+
+// Local read-only surfaces (for example the monitor page) reuse the same rules as guard
+// without throwing: stored text is redacted before it leaves the process.
+export function redact(text: string, extra: string[] = []): string {
+  let output = text;
+  const known = [...extra, ...Object.entries(process.env)
+    .filter(([name]) => /(?:KEY|TOKEN|PASSWORD|SECRET)$/i.test(name)).map(([, value]) => value ?? '')]
+    .filter(value => value.length >= 6);
+  for (const secret of known) if (secret && output.includes(secret)) output = output.split(secret).join('[REDACTED]');
+  for (const [, pattern] of rules) output = output.replace(new RegExp(pattern.source, `${pattern.flags}g`), '[REDACTED]');
+  return output;
+}

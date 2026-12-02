@@ -1,0 +1,18 @@
+import { setTimeout as delay } from 'node:timers/promises';
+import { runOne } from './automation.js';
+import { configHome } from './catalog.js';
+import { openStore } from './database.js';
+
+async function main() {
+  const dir = configHome();
+  const db = openStore(dir);
+  let stopping = false;
+  for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, () => { stopping = true; });
+  try {
+    if (process.argv.includes('--once')) { await runOne(db, dir); return; }
+    process.stdout.write(`AI Orchestrator worker ready (${dir}).\n`);
+    while (!stopping) if (!(await runOne(db, dir))) await delay(500);
+  } finally { db.close(); }
+}
+
+main().catch(() => { process.stderr.write('AI Orchestrator worker stopped. Check Node 24 and local storage.\n'); process.exitCode = 1; });

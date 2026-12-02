@@ -1,16 +1,14 @@
 {
-  "default": "primary/reasoner",
-  "providers": {
-    "primary": {
-      "base_url": "https://primary.example.invalid/v1",
-      "key_env": "AI_ORCHESTRATOR_REVIEW_KEY",
-      "models": ["reasoner", "fast"]
-    },
-    "secondary": {
-      "base_url": "https://secondary.example.invalid/v1",
-      "key_env": "SECONDARY_MODEL_KEY",
-      "models": { "reasoner": "vendor/reasoner-v2" }
-    }
+  "router": {
+    "provider": "opencode-go",
+    "model": "jev-1.14",
+    "key_env": "OPENCODE_GO_API_KEY"
   },
-  "roles": { "documentation": "primary/fast" }
+  "roles": {
+    "analysis": {
+      "base_url": "https://provider.example.invalid/v1",
+      "api_key": "",
+      "model": "your-analysis-model-id"
+    }
+  }
 }

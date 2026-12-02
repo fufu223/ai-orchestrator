@@ -13,9 +13,9 @@ export function openStore(dir: string) {
   const db = new DatabaseSync(join(dir, 'tasks.sqlite'));
   db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL');
   transaction(db, () => {
-    const version = db.prepare('PRAGMA user_version').get()!.user_version;
-    if (version === 2) return;
-    if (version !== 0 && version !== 1) throw new Error('Unsupported database version');
+    const version = Number(db.prepare('PRAGMA user_version').get()!.user_version);
+    if (version === 5) return;
+    if (version > 5 || version < 0) throw new Error('Unsupported database version');
     if (version === 0) db.exec(`
       CREATE TABLE tasks (
         id TEXT PRIMARY KEY, title TEXT NOT NULL, goal TEXT NOT NULL, snapshot TEXT NOT NULL,
@@ -43,10 +43,29 @@ export function openStore(dir: string) {
       ) STRICT;
       PRAGMA user_version=1;
     `);
-    db.exec(`ALTER TABLE tasks ADD COLUMN workflow TEXT;
+    if (version === 0 || version === 1) db.exec(`ALTER TABLE tasks ADD COLUMN workflow TEXT;
       ALTER TABLE steps ADD COLUMN phase TEXT;
       ALTER TABLE steps ADD COLUMN assignment TEXT;
       PRAGMA user_version=2;`);
+    if (version < 3) db.exec(`CREATE TABLE automation (
+      task_id TEXT PRIMARY KEY REFERENCES tasks(id), input TEXT NOT NULL,
+      status TEXT NOT NULL CHECK(status IN ('queued','running','blocked','done','failed')),
+      blocker TEXT, decision TEXT, bindings TEXT, retry_call TEXT, owner INTEGER, claimed_at INTEGER,
+      checkout TEXT, repairs INTEGER NOT NULL DEFAULT 0
+    ) STRICT;
+    CREATE INDEX automation_queue ON automation(status);
+    PRAGMA user_version=3;`);
+    if (version < 4) db.exec('ALTER TABLE automation ADD COLUMN changes TEXT; PRAGMA user_version=4;');
+    if (version < 5) db.exec(`
+      ALTER TABLE tasks ADD COLUMN created INTEGER;
+      CREATE INDEX IF NOT EXISTS calls_task ON calls(task_id);
+      CREATE INDEX IF NOT EXISTS events_task ON events(task_id);
+      UPDATE tasks SET created=COALESCE(
+        (SELECT MIN(started) FROM calls WHERE calls.task_id=tasks.id),
+        (SELECT MIN(CAST(strftime('%s',created) AS INTEGER)*1000) FROM events WHERE events.task_id=tasks.id)
+      ) WHERE created IS NULL;
+      PRAGMA user_version=5;
+    `);
   });
   return db;
 }

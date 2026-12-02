@@ -7,10 +7,12 @@
     "node": ">=24.12 <25"
   },
   "scripts": {
-    "roles": "node dist/roles-cli.js",
+    "setup": "node dist/setup.js",
+    "worker": "node dist/worker.js",
     "build": "tsc -p tsconfig.json",
     "test": "npm run build && node --test test/*.test.mjs",
-    "start": "node dist/server.js"
+    "start": "node dist/server.js",
+    "web": "node dist/web/cli.js"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",

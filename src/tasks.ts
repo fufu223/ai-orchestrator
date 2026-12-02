@@ -32,17 +32,17 @@ export function createTask(db: DatabaseSync, input: Create) {
     const raced = existing();
     if (raced) return raced;
     const task_id = randomUUID();
-    db.prepare('INSERT INTO tasks(id,title,goal,snapshot,create_key,input_hash) VALUES(?,?,?,?,?,?)')
-      .run(task_id, input.title, input.goal, JSON.stringify(tree), input.idempotency_key ?? null, hash);
+    db.prepare('INSERT INTO tasks(id,title,goal,snapshot,create_key,input_hash,created) VALUES(?,?,?,?,?,?,?)')
+      .run(task_id, input.title, input.goal, JSON.stringify(tree), input.idempotency_key ?? null, hash, Date.now());
     return { task_id, step_id: addStep(db, task_id, input.first_step) };
   });
 }
 
-export function recordProgress(db: DatabaseSync, input: Progress) {
+export function recordProgress(db: DatabaseSync, input: Progress, inTransaction = false) {
   guard(input);
   const { task_id, step_id, action, idempotency_key, next_step } = input;
   const hash = fingerprint(input);
-  return transaction(db, () => {
+  const record = () => {
     const saved = db.prepare('SELECT input_hash,result FROM events WHERE task_id=? AND idempotency_key=?').get(task_id, idempotency_key);
     if (saved) {
       if (saved.input_hash !== hash) throw new Fault('key_conflict', 'Progress key already used for different input.');
@@ -71,7 +71,8 @@ export function recordProgress(db: DatabaseSync, input: Progress) {
     db.prepare('INSERT INTO events(id,task_id,step_id,idempotency_key,input_hash,category,summary,evidence,result) VALUES(?,?,?,?,?,?,?,?,?)')
       .run(result.event_id, task_id, step_id, idempotency_key, hash, input.category, input.summary, JSON.stringify(input.evidence), JSON.stringify(result));
     return result;
-  });
+  };
+  return inTransaction ? record() : transaction(db, record);
 }
 
 type Row = NonNullable<ReturnType<ReturnType<DatabaseSync['prepare']>['get']>>;

@@ -1,9 +1,6 @@
-# 示例项目的 Codex 会话约定
+# 项目任务交接
 
-多角色开发使用项目的 `.ai-orchestrator.roles.json`。用 `start_workflow` 建档，按需选择 `analysis`、`development`、`testing`、`documentation`。用户点名某个角色临时换模型时从 `orchestrator://managers` 确认来源与 ID，并在 `overrides` 中指定。每步先 `resume_task`，使用 `todo` 的角色和已记录的结果，整理必要的上下文交给此次委派。`apply_patch` 本地检查和应用实现，`run_tests` 真实执行后记录 `execution.command`、`exit_code`、`summary`，`write_docs` 本地写入文档。按返回的新步骤接续，直到结案或需要用户决定未知调用。
-
-多步排查、跨模块开发、委派模型或跨会话接续时，先用 `create_task` 建档并告知用户任务号。简单问题直接处理。重试写操作沿用首次的幂等键。
-
-把本机已验证的事实和证据用 `record_progress` 记录，推测或缺失的验证条件记为 `open_question`。需要第二模型时，创建 `model` 步骤，用 `delegate_model` 发送脱敏摘要。代码和日志片段只能放在 `evidence`，先检查项目和服务商的外发约定。
-
-委派返回 `unknown` 时展示调用号和潜在重复计费风险。只在用户对具体调用明确同意重发后填写 `retry_of_call_id` 和 `user_authorization`。模型意见单独保留，采纳或驳回的理由写为 `decision`。换对话时先 `resume_task`，检查工作树变化和待办。
+- 用户要求在当前项目新增功能、修复 bug、重构、排查具体故障、补测试或交付文档时，主助手先把任务提交给 AI Orchestrator 的 `submit_task`。从对话整理任务目标、已有约束和可验证的验收条件，使用当前 Git 工作树的绝对路径，并为同一次提交及其重试保留同一个幂等键。
+- 「实现」「加一个功能」「修复」等明确要求修改项目的表达使用 `workspace_write`。「分析」「看看原因」「给建议」等调查请求使用 `read_only`。普通问答和使用说明直接回答。仅在关键信息无法从对话或项目中确定时提问。
+- 由编排器的判断模型选择角色，主助手使用返回的任务状态向用户说明下一步。任务号用于跟踪与跨会话恢复。用户说「继续之前的任务」或「这个任务怎么样」时，有任务号就用 `resume_task` 查询，缺少任务号再向用户确认。
+- 工具不可用、配置缺失或任务暂停时，告诉用户实际障碍。任务处于排队或执行状态时，按实际状态汇报。配置修复后可用 `resolve_task` 接续原任务。上游调用状态未知时，须得到用户对该次调用的明确授权才可重发。
