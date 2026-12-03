@@ -11,12 +11,7 @@
 <body>
 <header class="topbar">
   <a class="brand" href="#/health" aria-label="AI Orchestrator 首页">
-    <svg class="logo" viewBox="0 0 24 24" aria-hidden="true">
-      <rect x="3" y="3" width="7" height="7" rx="1.5" fill="currentColor" opacity=".9"/>
-      <rect x="14" y="3" width="7" height="7" rx="1.5" fill="currentColor" opacity=".35"/>
-      <rect x="3" y="14" width="7" height="7" rx="1.5" fill="currentColor" opacity=".35"/>
-      <rect x="14" y="14" width="7" height="7" rx="1.5" fill="currentColor" opacity=".9"/>
-    </svg>
+    <span class="dashboard-logo" aria-hidden="true">✦</span>
     <strong>AI Orchestrator</strong>
   </a>
   <nav class="primary-nav" aria-label="主导航">
@@ -33,17 +28,14 @@
       </label>
       <button id="refresh-now" class="ghost-button" type="button">刷新</button>
     </div>
-    <label class="theme-control">
-      <span>主题</span>
-      <select id="theme" aria-label="界面主题"><option value="dark">黑色</option><option value="light">白色</option></select>
-    </label>
+    <button type="button" id="theme-toggle" class="dashboard-theme" aria-label="切换主题" title="切换主题">☀</button>
   </div>
 </header>
 
 <main id="health-view" class="page" aria-labelledby="health-title">
   <div class="page-inner">
     <header class="page-head">
-      <h1 id="health-title">运行健康</h1>
+      <div><h1 id="health-title">运行健康</h1><p>查看任务状态和需要处理的异常。</p></div>
       <a class="outline-link" href="#/tasks">查看全部任务 <span aria-hidden="true">→</span></a>
     </header>
     <div id="health-service" class="health-service" role="status">正在连接本机监控…</div>
@@ -58,14 +50,11 @@
 <main id="tasks-view" class="layout" aria-label="任务" hidden>
   <aside class="sidebar" aria-label="任务列表">
     <div class="sidebar-head">
-      <div class="sidebar-title">
-        <h1>任务</h1>
-        <span id="task-total" class="count">0</span>
-      </div>
+      <h1 class="dashboard-list-title">任务列表 <span id="task-total">(0)</span></h1>
       <div id="filters" class="filters" role="group" aria-label="状态筛选"></div>
       <label class="search">
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/></svg>
-        <input id="search" type="search" aria-label="搜索任务" placeholder="搜索标题 / 目标 / 任务号" autocomplete="off" spellcheck="false">
+        <input id="search" type="search" aria-label="搜索任务" placeholder="搜索任务 ID / 任务摘要…" autocomplete="off" spellcheck="false">
       </label>
     </div>
     <div id="task-list" class="task-list" role="list"></div>
@@ -88,7 +77,7 @@
       <div id="providers-feedback" class="settings-feedback" role="status"></div>
       <div id="providers-list" class="provider-list"></div>
     </section>
-    <form id="settings-form" hidden>
+    <form id="settings-form" class="settings-section" aria-labelledby="roles-title" hidden>
       <div class="settings-section-head roles-section-head">
         <div><h2 id="roles-title">角色模型</h2><p>使用默认配置可清除该角色的覆盖。</p></div>
       </div>

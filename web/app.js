@@ -1,11 +1,10 @@
 const FILTERS = [
   { key: 'all', label: '全部' },
   { key: 'active', label: '进行中' },
-  { key: 'blocked', label: '阻塞' },
+  { key: 'done', label: '已完成' },
   { key: 'failed', label: '失败' },
-  { key: 'done', label: '已完成' }
+  { key: 'blocked', label: '阻塞' }
 ];
-const ROLE_ORDER = ['analysis', 'development', 'testing', 'documentation', 'review'];
 const PHASE_LABELS = {
   router: '任务决策', analysis: '任务分析', development: '代码开发', apply_patch: '应用补丁',
   testing: '测试设计', run_tests: '本地测试', documentation: '文档编写', write_docs: '文档写入', review: '代码审查'
@@ -30,8 +29,10 @@ const filtersEl = $('#filters');
 const listEl = $('#task-list');
 const detailEl = $('#detail');
 const searchEl = $('#search');
-const totalEl = $('#task-total');
 const syncEl = $('#sync-state');
+const monitorActions = $('#monitor-actions');
+const totalEl = $('#task-total');
+const themeToggle = $('#theme-toggle');
 const syncTextEl = $('#sync-text');
 const autoEl = $('#auto-refresh');
 const refreshEl = $('#refresh-now');
@@ -56,7 +57,6 @@ const providerForm = $('#provider-form');
 const providerModelsEl = $('#provider-models');
 const providerFeedbackEl = $('#provider-feedback');
 const providerConflictEl = $('#provider-refresh-draft');
-const themeEl = $('#theme');
 
 const ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 const esc = value => String(value ?? '').replace(/[&<>"']/g, ch => ESC[ch]);
@@ -101,49 +101,19 @@ function tokens(usage) {
 
 function renderFilters() {
   const focused = filtersEl.contains(document.activeElement) ? document.activeElement.dataset.filter : null;
-  filtersEl.innerHTML = FILTERS.map(filter => {
-    const count = state.counts[filter.key] ?? 0;
-    return `<button type="button" class="filter ${state.filter === filter.key ? 'is-active' : ''}"
-      aria-pressed="${state.filter === filter.key}" data-filter="${filter.key}">
-      ${filter.label}<span class="filter-count">${count}</span></button>`;
-  }).join('');
-  totalEl.textContent = String(state.counts.all ?? 0);
+  filtersEl.innerHTML = FILTERS.map(({ key, label }) => `<button type="button" class="filter ${state.filter === key ? 'is-active' : ''}" aria-pressed="${state.filter === key}" data-filter="${key}">${label} <span class="filter-count">${state.counts[key] ?? 0}</span></button>`).join('');
+  totalEl.textContent = `(${state.counts.all ?? 0})`;
   if (focused) $(`[data-filter="${focused}"]`, filtersEl)?.focus({ preventScroll: true });
 }
 
-function progressDots(done, total) {
-  if (!total) return '';
-  if (total <= 8) {
-    return `<span class="task-progress">${Array.from({ length: total }, (_, index) =>
-      `<i class="${index < done ? 'on' : ''}"></i>`).join('')}<span>${done}/${total}</span></span>`;
-  }
-  return `<span class="task-progress"><span>${done}/${total} 步</span></span>`;
-}
-
 function taskItem(task) {
-  const step = task.current_step;
-  const hasStep = Boolean(step) && task.steps_total > 0;
-  const phase = hasStep ? stepTitle(task.phase, step?.description) : '尚未开始';
-  const local = step && step.kind === 'local';
-  const routeLabel = !hasStep ? '等待 Worker 领取' : task.status === 'queued' ? '等待 JEV 决策' : local ? '本地环境' : '路由待记录';
-  const route = task.provider || task.model
-    ? `<div class="task-route mono"><span class="provider">${esc(task.provider ?? '—')}</span><span>/</span><span class="model">${esc(task.model ?? '—')}</span></div>`
-    : `<div class="task-route mono"><span class="provider">${routeLabel}</span></div>`;
-  const stepInfo = hasStep
-    ? `<span class="task-step">${esc(phase)}</span>${roleBadge(task.role)}`
-    : `<span class="task-step">等待 Worker 领取</span>`;
-  return `<div role="listitem"><a class="task ${state.selectedId === task.id ? 'is-selected' : ''}" href="${taskHref(task.id)}" ${state.selectedId === task.id ? 'aria-current="page"' : ''}
-    title="创建 ${esc(formatFull(task.created))} · 更新 ${esc(formatFull(task.updated))}">
-    <div class="task-top">
-      <span class="status-dot is-${esc(task.status)}"></span>
-      <span class="task-title">${esc(task.title)}</span>
-      <span class="task-age">${esc(relative(task.updated))}</span>
-    </div>
-    <div class="task-meta">${pill(task.status)}${stepInfo}${progressDots(task.steps_done, task.steps_total)}</div>
-    ${route}
-    <div class="task-foot">
-      <span class="task-id">${esc(task.short_id)}…</span>
-      <span class="task-created">创建 ${esc(formatShort(task.created))}</span>
+  const route = [task.provider, task.model].filter(Boolean).join(' / ') || (task.current_step?.kind === 'local' ? '本地环境' : '尚无模型记录');
+  const selected = state.selectedId === task.id;
+  return `<div class="task-list-row" role="listitem"><a class="task is-${esc(task.status)} ${selected ? 'is-selected' : ''}" href="${taskHref(task.id)}" ${selected ? 'aria-current="page"' : ''}>
+    <span class="dashboard-task-dot" aria-hidden="true"></span>
+    <div class="dashboard-task-content"><div class="dashboard-task-title"><span class="task-title" title="${esc(task.title)}">${esc(task.title)}</span><span class="task-age" title="${esc(formatFull(task.updated))}">${esc(relative(task.updated))}</span></div>
+      <div class="task-meta">${pill(task.status)}<span>${task.steps_done} / ${task.steps_total}</span></div>
+      <div class="dashboard-task-model" title="${esc(route)}">${esc(route)}</div>
     </div>
   </a></div>`;
 }
@@ -175,29 +145,6 @@ function emptyDetail() {
     <strong>选择一个任务</strong>
     <p>查看从 JEV 决策、模型路由、Worker 执行到结果回传的完整生命周期。左侧列表每 3 秒自动更新。</p>
   </div></div>`;
-}
-
-function headHtml(d) {
-  const task = d.task;
-  const mode = task.mode ? MODE_LABELS[task.mode] : '手动工作流';
-  return `<section class="detail-head">
-    <div class="title-row">
-      <h1>${esc(task.title)}</h1>
-      ${pill(task.status)}
-    </div>
-    <div class="id-row">
-      <code>${esc(task.id)}</code>
-      <button type="button" class="copy-button" data-copy="${esc(task.id)}">复制任务号</button>
-    </div>
-    <div class="meta-grid">
-      <div class="meta"><dt>当前阶段</dt><dd>${esc(task.phase ? phaseLabel(task.phase) : task.current_step?.description || '—')}${task.role ? ` · <span class="mono">${esc(task.role === 'router' ? 'JEV' : task.role)}</span>` : ''}</dd></div>
-      <div class="meta"><dt>供应商 / 模型</dt><dd class="mono">${esc(task.provider ?? '—')} / ${esc(task.model ?? '—')}</dd></div>
-      <div class="meta"><dt>模式</dt><dd>${esc(mode)}</dd></div>
-      <div class="meta"><dt>进度</dt><dd>${task.steps_done}/${task.steps_total} 步 · ${d.stats.calls} 次调用${d.stats.retries ? ` · ${d.stats.retries} 次重试` : ''}</dd></div>
-      <div class="meta"><dt>创建时间</dt><dd class="mono">${esc(formatFull(task.created))}</dd></div>
-      <div class="meta"><dt>最后更新</dt><dd class="mono">${esc(formatFull(task.updated))}</dd></div>
-    </div>
-  </section>`;
 }
 
 function goalHtml(d) {
@@ -233,95 +180,6 @@ function blockerHtml(blocker) {
   </div>`;
 }
 
-function scoreRows(scores) {
-  const names = [...ROLE_ORDER.filter(role => Object.hasOwn(scores, role)), ...Object.keys(scores).filter(role => !ROLE_ORDER.includes(role))];
-  return names.map(role => {
-    const value = Math.max(0, Math.min(1, Number(scores[role]) || 0));
-    return `<div class="score">
-      <span class="score-name" title="${esc(role)}">${esc(ROLE_LABELS[role] ?? role)}</span>
-      <progress class="score-track ${value >= 0.7 ? 'is-selected' : ''}" max="100" value="${Math.round(value * 100)}" aria-label="${esc(role)} ${value.toFixed(2)}"></progress>
-      <span class="score-value">${value.toFixed(2)}</span>
-    </div>`;
-  }).join('');
-}
-
-function jevHtml(d) {
-  const jev = d.jev;
-  const automatic = jev.mode === 'automatic';
-  const decision = jev.decision;
-  const router = jev.router;
-  const bindings = jev.bindings ? Object.entries(jev.bindings).sort((a, b) =>
-    (ROLE_ORDER.indexOf(a[0]) + 1 || 99) - (ROLE_ORDER.indexOf(b[0]) + 1 || 99)) : [];
-  const bindingTable = bindings.length ? `<table class="route-table">
-      <thead><tr><th>角色</th><th>供应商</th><th>模型</th></tr></thead>
-      <tbody>${bindings.map(([role, binding]) => `<tr>
-        <td>${esc(roleLabel(role))}</td>
-        <td class="mono">${esc(binding.provider)}</td>
-        <td class="mono">${esc(binding.model)}</td>
-      </tr>`).join('')}</tbody>
-    </table>` : `<p class="hint">${automatic ? '尚未固定角色绑定。' : '该任务没有固定模型路由，步骤由 Codex 直接执行。'}</p>`;
-
-  let left = '';
-  if (automatic) {
-    if (decision) {
-      const selected = decision.selected ?? [];
-      left = `<div class="section-label">角色置信度（JEV noul）</div>
-        <div class="scores">${scoreRows(decision.scores ?? {})}</div>
-        <div class="section-label is-spaced">选择结果</div>
-        <div class="chips">${ROLE_ORDER.concat(selected.filter(role => !ROLE_ORDER.includes(role))).map(role =>
-          `<span class="chip ${selected.includes(role) ? 'is-on' : ''}" title="${esc(role)}"><span class="dot"></span>${esc(ROLE_LABELS[role] ?? role)}</span>`).join('')}</div>
-        ${decision.adjustments?.length ? `<div class="diag diag-soft is-spaced"><span class="diag-code">调整</span>${decision.adjustments.map(esc).join('；')}</div>` : ''}`;
-    } else if (router && router.status === 'running') {
-      left = `<p class="hint">JEV 正在评估任务并选择角色…</p>`;
-    } else if (router && router.status === 'unknown') {
-      left = `<p class="hint">JEV 调用状态未知，尚未产生决策记录。</p>
-        <div class="diag"><span class="diag-code">${esc(router.diagnostic?.code ?? 'unknown')}</span>${esc(router.diagnostic?.message ?? '需要重新授权或修复路由配置。')}</div>`;
-    } else {
-      const blockerCode = d.blocker?.code;
-      const reason = blockerCode === 'configuration_required'
-        ? '提交时配置检查未通过，任务在派发前已经阻塞，JEV 还没有被调用。补齐配置后用 resolve_task 恢复任务。'
-        : blockerCode === 'worktree_changed'
-          ? '源工作树的分支或提交已变化，任务尚未派发到 JEV。'
-          : d.task.status === 'queued'
-            ? '任务在队列中等待 Worker 领取。提交任务只会入队，JEV 在 Worker 开始处理时才调用。'
-            : d.task.status === 'blocked' || d.task.status === 'failed'
-              ? '任务没有进入 JEV 决策阶段。'
-              : '尚未产生决策记录。';
-      left = `<p class="hint">${esc(reason)}</p>`;
-    }
-  } else {
-    left = `<p class="hint">本任务通过手动工作流创建，没有调用 JEV 决策层。角色与模型由提交时固定的指派决定。</p>`;
-  }
-
-  const routerLine = router ? `<div class="call-meta is-spaced">
-      <span>JEV 调用 ${esc(statusLabel(router.status))}</span><span>${esc(router.provider)} / ${esc(router.model)}</span>
-      <span>${esc(formatFull(router.started))}</span><span>${esc(duration(router.elapsed_ms))}</span>
-      ${tokens(router.usage) ? `<span>${esc(tokens(router.usage))}</span>` : ''}
-    </div>
-    ${router.diagnostic ? `<div class="diag"><span class="diag-code">${esc(router.diagnostic.code)}</span>${esc(router.diagnostic.message)}</div>` : ''}` : '';
-
-  return `<details class="panel secondary-disclosure" data-section="jev" ${state.expanded.has('section:jev') ? 'open' : ''}>
-    <summary class="panel-head"><span class="chevron" aria-hidden="true">›</span><h2>JEV 决策与模型路由</h2><span class="spacer"></span>
-      <span class="tag">${automatic ? '自动工作流' : '手动工作流'}</span>
-      ${automatic && !router ? '<span class="tag">JEV 未调用</span>' : ''}
-      ${router ? `<span class="tag">${esc(router.model)}</span>` : ''}
-    </summary>
-    <div class="panel-body">
-      <div class="jev-grid ${bindings.length ? '' : 'is-single'}">
-        <div>${left}</div>
-        <div><div class="section-label">最终模型路由</div>${bindingTable}</div>
-      </div>
-      ${routerLine}
-      <div class="note">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5M12 8v.5"/></svg>
-        <span>${automatic
-          ? 'JEV 当前版本只输出角色置信度与角色选择；任务类型、复杂度分级和选择理由没有写入本地数据，页面按实际记录展示，不做推断。最终供应商与模型来自本机 config.json 的角色绑定。'
-          : '本任务走手动工作流，没有 JEV 决策记录；阶段由 Codex 通过 MCP 调用推进，模型调用只在手动委派时发生。'}</span>
-      </div>
-    </div>
-  </details>`;
-}
-
 function callHtml(call) {
   const diag = call.diagnostic
     ? `<div class="diag"><span class="diag-code">${esc(call.diagnostic.code)}${call.diagnostic.http_status ? ` · HTTP ${call.diagnostic.http_status}` : ''}</span>${esc(call.diagnostic.message)}</div>`
@@ -338,7 +196,7 @@ function callHtml(call) {
   </div>`;
 }
 
-function eventHtml(event) {
+function eventOutputHtml(event) {
   const execution = event.execution;
   const exec = execution
     ? `<div class="exec"><code>${esc(execution.command)}</code><span class="exit ${execution.exit_code === 0 ? 'is-ok' : 'is-bad'}">退出码 ${esc(execution.exit_code)}</span></div>`
@@ -346,125 +204,143 @@ function eventHtml(event) {
   const evidence = event.evidence?.length
     ? `<details><summary>证据 / 输出</summary><pre class="block small">${esc(event.evidence.join('\n'))}</pre></details>`
     : '';
+  return `${exec}${evidence}`;
+}
+
+function eventHtml(event) {
   return `<div class="event">
     <div class="event-head"><span class="event-cat is-${esc(event.category)}">${esc(CATEGORY_LABELS[event.category] ?? event.category)}</span><span>${esc(event.summary)}</span></div>
     <div class="event-meta">${esc(formatFull(event.created))}</div>
-    ${exec}${evidence}
+    ${eventOutputHtml(event)}
   </div>`;
 }
 
-function nodeHtml(node) {
-  const open = state.expanded.has(node.step_id) ? 'open' : '';
-  const route = node.provider || node.model
-    ? `${esc(node.provider ?? '—')} / ${esc(node.model ?? '—')}`
-    : (node.kind === 'local' ? '本地环境' : '—');
-  const times = [];
-  times.push(`<span class="kv-inline"><strong>开始</strong>${esc(formatFull(node.started))}</span>`);
-  times.push(`<span class="kv-inline"><strong>结束</strong>${esc(formatFull(node.ended))}</span>`);
-  if (node.duration_ms !== null) times.push(`<span class="kv-inline"><strong>耗时</strong>${esc(duration(node.duration_ms))}</span>`);
-  times.push(`<span class="kv-inline"><strong>调用</strong>${node.calls.length} 次</span>`);
-  if (node.retries) times.push(`<span class="kv-inline"><strong>重试</strong>${node.retries} 次</span>`);
-  const calls = node.calls.length ? node.calls.map(callHtml).join('') : '';
-  const events = node.events.length ? node.events.map(eventHtml).join('') : '';
-  const empty = !calls && !events
-    ? `<p class="node-empty">${node.status === 'waiting' ? '该阶段尚未开始，没有执行记录。' : '该阶段没有记录调用或事件。'}</p>` : '';
-  return `<div class="node is-${esc(node.status)}">
-    <span class="node-dot"></span>
-    <details class="node-card" data-step="${esc(node.step_id)}" ${open}>
-      <summary class="node-head">
-        <span class="node-index">${String(node.seq).padStart(2, '0')}</span>
-        <span class="node-title"><span class="phase">${esc(stepTitle(node.phase, node.description))}</span>${roleBadge(node.role)}</span>
-        <span class="node-model">${route}</span>
-        ${pill(node.status)}
-        <span class="chevron">›</span>
-      </summary>
-      <div class="node-body">
-        <div class="node-time">${times.join('')}</div>
-        <p class="node-desc">${esc(node.description)}</p>
-        ${empty}${calls}${events}
-      </div>
-    </details>
-  </div>`;
+function clockTime(value) {
+  return value ? new Date(value).toLocaleTimeString('zh-CN', { hour12: false }) : '—';
 }
 
-function timelineHtml(d) {
-  const done = d.lifecycle.filter(node => node.status === 'done').length;
-  return `<section class="panel">
-    <div class="panel-head"><h2>生命周期</h2><span class="spacer"></span>
-      <span class="tag">已完成 ${done} / ${d.lifecycle.length} 步</span>
-      <span class="tag">${d.stats.calls} 次调用</span>
-      ${d.stats.retries ? `<span class="tag">${d.stats.retries} 次重试</span>` : ''}
+function elapsedClock(start, end) {
+  if (!start || !end) return '—';
+  const seconds = Math.max(0, Math.floor((end - start) / 1000));
+  return [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
+    .map(value => String(value).padStart(2, '0')).join(':');
+}
+
+function dashboardHeading(icon, label, extra = '') {
+  return `<div class="dashboard-card-head"><h2><span class="dashboard-icon" aria-hidden="true">${icon}</span>${label}</h2>${extra}</div>`;
+}
+
+function dashboardHero(d) {
+  const { task, worker } = d;
+  const current = task.current_step;
+  const active = task.status === 'running';
+  const percent = task.steps_total ? Math.round(task.steps_done / task.steps_total * 100) : 0;
+  const start = worker.claimed_at ?? task.created;
+  const phase = current ? stepTitle(current.phase, current.description) : '等待开始';
+  return `<section class="dashboard-card dashboard-hero">
+    <div class="dashboard-hero-title"><span class="dashboard-emblem" aria-hidden="true">✦</span><div class="dashboard-title-text">
+      <h1 title="${esc(task.title)}">${esc(task.title)}</h1><div class="dashboard-task-id"><span>任务 ID</span><code>${esc(task.id)}</code><button type="button" class="dashboard-copy" data-copy="${esc(task.id)}" title="复制任务号" aria-label="复制任务号">▢</button></div>
+    </div><div class="dashboard-title-actions">
+      <button type="button" class="dashboard-context-button" data-task-panel="request" aria-controls="dashboard-request" aria-expanded="${state.expanded.has('section:request')}">任务请求</button>
+      ${d.blocker ? `<button type="button" class="dashboard-status-button" data-task-panel="blocker" aria-controls="dashboard-blocker" aria-expanded="${state.expanded.has('section:blocker')}" aria-label="查看任务阻塞原因">${pill(task.status)}</button>` : pill(task.status)}
+    </div></div>
+    <div class="dashboard-hero-metrics">
+      <div class="dashboard-metric dashboard-progress"><span>执行进度</span><div><strong>${task.steps_done} / ${task.steps_total}</strong><progress max="100" value="${percent}" aria-label="执行进度 ${percent}%"></progress></div><small>${percent}%</small></div>
+      <div class="dashboard-metric"><span>当前阶段</span><div class="dashboard-metric-main"><i class="dashboard-metric-icon dashboard-phase-icon" aria-hidden="true"></i><div><strong title="${esc(phase)}">${esc(phase)}</strong></div></div></div>
+      <div class="dashboard-metric"><span>当前模型</span><div class="dashboard-metric-main"><i class="dashboard-metric-icon dashboard-model-icon" aria-hidden="true">✺</i><div><strong title="${esc(task.model ?? '')}">${esc(task.model ?? (current?.kind === 'local' ? '本地环境' : '—'))}</strong>${task.provider ? `<small>${esc(task.provider)}</small>` : ''}</div></div></div>
+      <div class="dashboard-metric"><span>已运行时长</span><div class="dashboard-metric-main"><i class="dashboard-metric-icon dashboard-clock" aria-hidden="true"></i><strong ${active && start ? `data-elapsed-start="${start}"` : ''}>${elapsedClock(start, active ? state.now : task.updated)}</strong></div></div>
     </div>
-    <div class="panel-body"><div class="timeline">${d.lifecycle.map(nodeHtml).join('')}</div></div>
+    <section class="dashboard-context" id="dashboard-request" aria-label="任务请求" ${state.expanded.has('section:request') ? '' : 'hidden'}>
+      <div class="dashboard-context-meta"><span>发起于 ${esc(formatFull(task.created))}</span>${task.mode ? `<span>${esc(MODE_LABELS[task.mode])}</span>` : ''}</div>${goalHtml(d)}
+    </section>
+    ${d.blocker ? `<section class="dashboard-context" id="dashboard-blocker" aria-label="阻塞原因" ${state.expanded.has('section:blocker') ? '' : 'hidden'}>${blockerHtml(d.blocker)}</section>` : ''}
   </section>`;
 }
 
-function workerHtml(d) {
-  const worker = d.worker;
-  const executions = d.events.filter(event => event.execution);
-  const unknown = d.calls.filter(call => call.status === 'unknown');
-  const retries = d.calls.filter(call => call.attempt_no > 1);
-  let workerState;
-  if (!worker.automatic) workerState = '手动模式 · 由 Codex 通过 MCP 推进';
-  else if (worker.alive) workerState = `Worker 在线 · PID ${worker.owner}`;
-  else if (worker.owner) workerState = `Worker 进程已退出 · PID ${worker.owner}`;
-  else if (d.task.status === 'queued') workerState = '排队中 · 等待 Worker 领取';
-  else if (d.task.status === 'blocked') workerState = '任务阻塞 · Worker 未在执行';
-  else if (d.task.status === 'failed') workerState = '任务失败 · Worker 已停止';
-  else if (d.task.status === 'done') workerState = '任务已完成';
-  else workerState = '未在执行';
-  const execBlocks = executions.map(event => {
-    const execution = event.execution;
-    return `<div class="call">
-      <div class="call-head">${pill(execution.exit_code === 0 ? 'done' : 'failed')}
-        <span class="call-role">${esc(execution.exit_code === 0 ? '本地验证通过' : '本地验证失败')}</span>
-        <span class="call-model">${esc(formatFull(event.created))}</span></div>
-      <div class="exec"><code>${esc(execution.command)}</code><span class="exit ${execution.exit_code === 0 ? 'is-ok' : 'is-bad'}">退出码 ${esc(execution.exit_code)}</span></div>
-      ${event.evidence?.length ? `<details><summary>命令输出</summary><pre class="block small">${esc(event.evidence.join('\n'))}</pre></details>` : ''}
-    </div>`;
-  }).join('');
-  const unknownBlocks = unknown.map(call => `<div class="unknown">
-      <div><code>${esc(call.call_id)}</code> · ${esc(call.role)} · ${esc(call.provider)} / ${esc(call.model)}</div>
-      <div>${esc(call.diagnostic?.message ?? '上游调用状态未知，可能已计费。')}${call.retryable ? ' 需要用户明确授权后重试。' : ' 该调用不可自动重试。'}</div>
-    </div>`).join('');
-  const retryBlocks = retries.map(call => `<div class="event"><div class="event-head"><span class="event-cat">重试</span><span>${esc(call.role)} 第 ${call.attempt_no} 次调用 · ${esc(call.provider)} / ${esc(call.model)}</span></div><div class="event-meta">${esc(formatFull(call.started))}</div></div>`).join('');
-  return `<details class="panel secondary-disclosure" data-section="worker" ${state.expanded.has('section:worker') ? 'open' : ''}>
-    <summary class="panel-head"><span class="chevron" aria-hidden="true">›</span><h2>Worker 与执行环境</h2><span class="spacer"></span>
-      ${worker.automatic ? `<span class="tag">${worker.alive ? 'Worker 在线' : 'Worker 未运行'}</span>` : '<span class="tag">手动</span>'}
-      ${worker.repairs ? `<span class="tag">已修复 ${worker.repairs} 次</span>` : ''}
+function dashboardStage(node, focused) {
+  const status = node.status;
+  const phase = stepTitle(node.phase, node.description);
+  const description = node.description !== phase ? node.description : '';
+  const time = status === 'running' ? elapsedClock(node.started, state.now) : clockTime(node.ended ?? node.started);
+  const details = [...node.calls.map(callHtml), ...node.events.map(eventHtml)].join('');
+  const icon = { done: '✓', running: '◔', failed: '!', blocked: '!' }[status] ?? '·';
+  return `<details class="dashboard-stage is-${esc(status)} ${focused ? 'is-current' : ''}" data-step="${esc(node.step_id)}" ${state.expanded.has(node.step_id) ? 'open' : ''}>
+    <summary class="dashboard-stage-row" aria-label="${esc(stepTitle(node.phase, node.description))} · ${esc(statusLabel(status))}">
+      <span class="dashboard-stage-dot" aria-hidden="true">${icon}</span><span class="dashboard-stage-index">${String(node.seq).padStart(2, '0')}</span>
+      <span class="dashboard-stage-content"><span class="dashboard-stage-title"><strong>${esc(node.phase === 'router' ? 'JEV 任务决策' : stepTitle(node.phase, node.description))}</strong>${roleBadge(node.role)}</span><span class="dashboard-stage-desc" title="${esc(description)}">${esc(description)}</span></span>
+      <span class="dashboard-stage-status">${pill(status)}<time ${status === 'running' && node.started ? `data-elapsed-start="${node.started}"` : ''}>${time}</time></span>
     </summary>
-    <div class="panel-body">
-      <div class="worker-grid">
-        <div class="worker-item"><dt>执行进程</dt><dd>${esc(workerState)}</dd></div>
-        <div class="worker-item"><dt>领取时间</dt><dd class="mono">${esc(formatFull(worker.claimed_at))}</dd></div>
-        <div class="worker-item"><dt>隔离工作树</dt><dd class="mono" title="${esc(worker.checkout ?? '')}">${esc(worker.checkout ?? '未创建（直接使用源工作树）')}</dd></div>
-        <div class="worker-item"><dt>源工作树</dt><dd class="mono" title="${esc(d.task.worktree?.root ?? '')}">${esc(d.task.worktree?.root ?? '—')}</dd></div>
-        <div class="worker-item full"><dt>变更摘要</dt><dd>${worker.changes ? `<pre class="block small">${esc(worker.changes)}</pre>` : '<span class="hint">暂无 Git 变更记录。</span>'}</dd></div>
-        <div class="worker-item full"><dt>本地执行记录</dt><dd>${execBlocks || '<span class="hint">尚未记录本地命令执行。</span>'}</dd></div>
-        <div class="worker-item full"><dt>未知调用</dt><dd>${unknownBlocks ? `<div class="unknown-list">${unknownBlocks}</div>` : '<span class="hint">没有状态未知的调用。</span>'}</dd></div>
-        ${retryBlocks ? `<div class="worker-item full"><dt>重试记录</dt><dd>${retryBlocks}</dd></div>` : ''}
-      </div>
-    </div>
+    <div class="dashboard-stage-detail">${node.error ? `<p class="dashboard-alert">${esc(node.error.message)}</p>` : ''}${details || '<p class="dashboard-muted">此阶段暂无调用或事件记录。</p>'}</div>
   </details>`;
 }
 
-function eventsHtml(d) {
-  if (!d.events.length) {
-    return `<details class="panel secondary-disclosure" data-section="events" ${state.expanded.has('section:events') ? 'open' : ''}><summary class="panel-head"><span class="chevron" aria-hidden="true">›</span><h2>事件记录</h2></summary><div class="panel-body"><p class="hint">暂无事件记录。</p></div></details>`;
-  }
-  const stepLabel = stepId => {
-    const node = d.lifecycle.find(item => item.step_id === stepId);
-    return node ? node.label : '—';
-  };
-  return `<details class="panel secondary-disclosure" data-section="events" ${state.expanded.has('section:events') ? 'open' : ''}>
-    <summary class="panel-head"><span class="chevron" aria-hidden="true">›</span><h2>事件记录</h2><span class="spacer"></span><span class="tag">${d.events.length} 条</span></summary>
-    <div class="panel-body"><div class="events-table">${d.events.map(event => `<div class="events-row">
-      <span class="ev-time">${esc(formatShort(event.created))}</span>
-      <span class="ev-summary"><span class="event-cat is-${esc(event.category)}">${esc(CATEGORY_LABELS[event.category] ?? event.category)}</span> ${esc(event.summary)}</span>
-      <span class="ev-step">${esc(stepLabel(event.step_id))}</span>
-    </div>`).join('')}</div></div>
-  </details>`;
+function dashboardLifecycle(d) {
+  const focused = d.lifecycle.find(node => node.status === 'running' || node.status === 'blocked');
+  const attachedCalls = new Set(d.lifecycle.flatMap(step => step.calls.map(call => call.call_id)));
+  const detachedCalls = d.calls.filter(call => !attachedCalls.has(call.call_id));
+  return `<section class="dashboard-card dashboard-lifecycle">
+    ${dashboardHeading('▤', '任务执行生命周期', `<span class="dashboard-badge ${d.stats.done ? 'is-good' : ''}">${d.stats.done} / ${d.stats.steps} 阶段完成</span>`)}
+    <div class="dashboard-stages">${d.lifecycle.map(node => dashboardStage(node, node === focused)).join('') || '<p class="dashboard-empty">暂无执行阶段。</p>'}</div>
+    ${detachedCalls.length ? `<details class="dashboard-inline-disclosure" data-section="calls" ${state.expanded.has('section:calls') ? 'open' : ''}><summary>未关联阶段的调用</summary>${detachedCalls.map(callHtml).join('')}</details>` : ''}
+  </section>`;
 }
+
+function dashboardDecision(d) {
+  const { decision, router, bindings, mode } = d.jev;
+  const roles = [...new Set([...(decision?.selected ?? []), ...Object.keys(bindings ?? {})])];
+  const alternateScores = Object.entries(decision?.scores ?? {}).filter(([role]) => !roles.includes(role));
+  const result = decision ? '已决策' : mode === 'manual' ? '手动' : router ? statusLabel(router.status) : '等待决策';
+  return `<section class="dashboard-card dashboard-decision">
+    ${dashboardHeading('✦', 'JEV 决策', `<span class="dashboard-badge ${decision ? 'is-good' : ''}">${esc(result)}</span>`)}
+    ${router ? `<dl class="dashboard-decision-facts"><dt>决策模型</dt><dd>${esc([router.provider, router.model].filter(Boolean).join(' / '))}</dd><dt>决策耗时</dt><dd>${esc(duration(router.elapsed_ms))}</dd></dl>` : ''}
+    ${roles.length ? `<div class="dashboard-route-block"><h3>角色与模型路由</h3><ul class="dashboard-routes">${roles.map(role => {
+      const step = d.lifecycle.find(node => node.role === role);
+      const binding = bindings?.[role];
+      const route = binding ? `${binding.provider} / ${binding.model}` : [step?.provider, step?.model].filter(Boolean).join(' / ') || (step?.kind === 'local' ? '本地 Runner' : '待分配');
+      const score = decision?.scores?.[role];
+      return `<li><span class="dashboard-route-role">${esc(role)}</span><span class="dashboard-route-value" title="${esc(route)}">${esc(route)}</span>${Number.isFinite(score) ? `<span class="dashboard-route-score" title="角色评分" aria-label="角色评分 ${score.toFixed(2)}">${score.toFixed(2)}</span>` : ''}</li>`;
+    }).join('')}</ul></div>` : `<p class="dashboard-muted">${mode === 'manual' ? '此任务由手动工作流推进。' : '暂无角色与模型路由记录。'}</p>`}
+    ${alternateScores.length ? `<details class="dashboard-inline-disclosure" data-section="scores" ${state.expanded.has('section:scores') ? 'open' : ''}><summary>其他角色评分</summary><dl class="dashboard-score-list">${alternateScores.map(([role, score]) => `<dt>${esc(roleLabel(role))}</dt><dd>${Number.isFinite(score) ? score.toFixed(2) : '—'}</dd>`).join('')}</dl></details>` : ''}
+    ${decision?.adjustments?.length ? `<ul class="dashboard-adjustments" aria-label="决策调整">${decision.adjustments.map(item => `<li>${esc(item)}</li>`).join('')}</ul>` : ''}
+  </section>`;
+}
+
+function dashboardWorker(d) {
+  const { task, worker } = d;
+  const status = worker.alive ? '进程在线' : worker.automatic ? '进程离线' : '手动执行';
+  const fields = [
+    ['进程 ID', worker.owner],
+    ['领取时间', worker.claimed_at ? formatFull(worker.claimed_at) : null],
+    ['源工作树', task.worktree?.root],
+    ['隔离工作树', worker.checkout],
+    ['已修复', worker.repairs ? `${worker.repairs} 次` : null]
+  ].filter(([, value]) => value !== null && value !== undefined);
+  return `<section class="dashboard-card dashboard-worker">
+    ${dashboardHeading('▣', 'Worker 执行环境', `<span class="dashboard-badge ${worker.alive ? 'is-good' : ''}">${status}</span>`)}
+    ${fields.length ? `<dl class="dashboard-worker-grid">${fields.map(([label, value]) => `<div><dt>${label}</dt><dd title="${esc(value)}">${esc(value)}</dd></div>`).join('')}</dl>` : '<p class="dashboard-muted">暂无进程或工作树记录。</p>'}
+    ${worker.changes ? `<details class="dashboard-inline-disclosure" data-section="changes" ${state.expanded.has('section:changes') ? 'open' : ''}><summary>工作树变更</summary><pre class="block">${esc(worker.changes)}</pre></details>` : ''}
+  </section>`;
+}
+
+function dashboardEvents(d) {
+  const stepByEvent = new Map(d.lifecycle.flatMap(step => step.events.map(event => [event.event_id, step.step_id])));
+  const events = d.events.map(event => ({
+    time: event.created, text: event.summary, tone: event.category, event, step: stepByEvent.get(event.event_id)
+  }));
+  if (d.task.created) events.push({ time: d.task.created, text: '任务创建', tone: 'creation' });
+  events.sort((a, b) => (b.time ?? 0) - (a.time ?? 0));
+  const expanded = state.expanded.has('section:events');
+  const showAll = events.length > 3 || events.some(({ event, step }) => event && !step && (event.evidence?.length || event.execution));
+  return `<section class="dashboard-card dashboard-events">
+    ${dashboardHeading('◷', '最近事件', showAll ? `<button type="button" class="dashboard-link" data-task-panel="events" aria-controls="dashboard-event-list" aria-expanded="${expanded}">${expanded ? '收起' : '全部事件'}</button>` : '')}
+    ${events.length ? `<ol class="dashboard-events-list" id="dashboard-event-list">${events.map(({ time, tone, text, event, step }, index) => `<li ${index >= 3 ? 'data-older-event' : ''} ${index >= 3 && !expanded ? 'hidden' : ''}>
+      <span class="dashboard-event-dot is-${esc(tone)}" aria-hidden="true"></span><time title="${esc(formatFull(time))}">${clockTime(time)}</time>
+      ${step ? `<button type="button" class="dashboard-event-link" title="${esc(text)}" data-event-step="${esc(step)}">${esc(text)}</button>` : `<span class="dashboard-event-text" title="${esc(text)}">${esc(text)}</span>`}
+      ${event && !step && (event.evidence?.length || event.execution) ? `<div class="dashboard-event-record" ${expanded ? '' : 'hidden'}>${eventOutputHtml(event)}</div>` : ''}
+    </li>`).join('')}</ol>` : '<p class="dashboard-muted">暂无事件记录。</p>'}
+  </section>`;
+}
+
 
 function renderDetail(resetScroll = false) {
   const scroll = detailEl.scrollTop;
@@ -475,22 +351,46 @@ function renderDetail(resetScroll = false) {
   const d = state.detail;
   if (!d) {
     detailEl.innerHTML = `<div class="detail-inner">${warning || '<div class="skeleton"><div class="bar short"></div><div class="bar tall"></div><div class="bar"></div><div class="bar tall"></div></div>'}</div>`;
-    attachDetailEvents();
-    if (resetScroll) detailEl.scrollTop = 0;
-    return;
+  } else {
+    detailEl.innerHTML = `<div class="detail-inner dashboard-detail-inner">
+      ${warning}${dashboardHero(d)}
+      <div class="dashboard-columns dashboard-main">${dashboardLifecycle(d)}${dashboardDecision(d)}</div>
+      <div class="dashboard-columns dashboard-bottom">${dashboardWorker(d)}${dashboardEvents(d)}</div>
+    </div>`;
+    document.title = `${d.task.title} · AI Orchestrator`;
   }
-  detailEl.innerHTML = `<div class="detail-inner">
-    ${warning}${headHtml(d)}${blockerHtml(d.blocker)}${goalHtml(d)}${timelineHtml(d)}
-    ${jevHtml(d)}${workerHtml(d)}${eventsHtml(d)}
-  </div>`;
   detailEl.scrollTop = resetScroll ? 0 : scroll;
   attachDetailEvents();
-  document.title = `${d.task.title} · AI Orchestrator`;
 }
 
 function attachDetailEvents() {
   $('#retry-detail')?.addEventListener('click', () => void loadDetail(state.selectedId));
-  detailEl.querySelectorAll('details.node-card, details[data-section]').forEach(node => {
+  detailEl.querySelectorAll('[data-task-panel]').forEach(button => {
+    button.addEventListener('click', () => {
+      const panel = button.dataset.taskPanel;
+      const expanded = button.getAttribute('aria-expanded') === 'true';
+      const key = `section:${panel}`;
+      if (expanded) state.expanded.delete(key); else state.expanded.add(key);
+      button.setAttribute('aria-expanded', String(!expanded));
+      const target = document.getElementById(button.getAttribute('aria-controls'));
+      if (panel === 'events') {
+        button.textContent = expanded ? '全部事件' : '收起';
+        target.querySelectorAll('[data-older-event], .dashboard-event-record').forEach(item => { item.hidden = expanded; });
+      } else {
+        target.hidden = expanded;
+      }
+    });
+  });
+  detailEl.querySelectorAll('[data-event-step]').forEach(button => {
+    button.addEventListener('click', () => {
+      const stage = $(`[data-step="${CSS.escape(button.dataset.eventStep)}"]`, detailEl);
+      if (!stage) return;
+      stage.open = true;
+      $('summary', stage).focus({ preventScroll: true });
+      stage.scrollIntoView({ block: 'nearest' });
+    });
+  });
+  detailEl.querySelectorAll('details[data-step], details[data-section]').forEach(node => {
     node.addEventListener('toggle', () => {
       if (!node.isConnected) return;
       const id = node.dataset.step ?? `section:${node.dataset.section}`;
@@ -1015,7 +915,7 @@ function parseHashRoute() {
     const filter = new URLSearchParams(query).get('status');
     return { page: 'tasks', id: null, filter: FILTERS.some(item => item.key === filter) ? filter : 'all' };
   }
-  return { page: path === '/settings' ? 'settings' : 'health' };
+  return { page: path === '/settings' ? 'settings' : path === '/health' ? 'health' : 'tasks', id: null, filter: 'all' };
 }
 
 function applyHash() {
@@ -1024,7 +924,9 @@ function applyHash() {
   healthView.hidden = next.page !== 'health';
   tasksView.hidden = next.page !== 'tasks';
   settingsView.hidden = next.page !== 'settings';
-  $('#monitor-actions').hidden = next.page === 'settings';
+  const showTasks = next.page === 'tasks';
+  document.body.classList.toggle('is-task-view', showTasks);
+  monitorActions.hidden = next.page === 'settings';
   document.querySelectorAll('[data-page]').forEach(link => {
     if (link.dataset.page === next.page) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
@@ -1052,9 +954,7 @@ function applyHash() {
 function setDefaultExpanded(detail) {
   state.expandedFor = detail.task.id;
   state.expanded = new Set();
-  const active = detail.lifecycle.find(node => node.status === 'running' || node.status === 'blocked');
-  const node = active ?? (detail.lifecycle.length === 1 ? detail.lifecycle[0] : null);
-  if (node) state.expanded.add(node.step_id);
+
 }
 
 async function api(path, options = {}, timeoutMs = 8000) {
@@ -1128,7 +1028,15 @@ async function loadTasks() {
     if (listRequest === request) {
       listRequest = null;
       state.loading = false;
-      if (state.route === 'tasks') { renderFilters(); renderList(); }
+      if (state.route === 'tasks') {
+        if (!state.taskError && !state.selectedId && state.tasks.length) {
+          state.selectedId = state.tasks[0].id;
+          renderDetail(true);
+          void loadDetail(state.selectedId);
+        }
+        renderFilters();
+        renderList();
+      }
       updateSync();
     }
   }
@@ -1180,13 +1088,20 @@ function updateSync() {
     message = `已同步 · ${relative(lastSync)}`;
   }
   syncEl.className = `sync is-${status}`;
-  syncTextEl.textContent = message;
+  syncTextEl.textContent = status === 'live' ? '已连接' : status === 'paused' ? '已暂停' : message;
+  syncEl.title = message;
+  if (state.route === 'tasks') detailEl.querySelectorAll('[data-elapsed-start]').forEach(element => {
+    element.textContent = elapsedClock(Number(element.dataset.elapsedStart), state.now);
+  });
 }
 
 function applyTheme(theme) {
   const value = theme === 'light' ? 'light' : 'dark';
   document.documentElement.dataset.theme = value;
-  themeEl.value = value;
+  const next = value === 'dark' ? '切换浅色主题' : '切换深色主题';
+  themeToggle.textContent = value === 'dark' ? '☀' : '◐';
+  themeToggle.setAttribute('aria-label', next);
+  themeToggle.title = next;
 }
 
 function bind() {
@@ -1213,6 +1128,11 @@ function bind() {
     updateSync();
     if (state.auto) void refresh(true);
   });
+  themeToggle.addEventListener('click', () => {
+    const theme = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+    applyTheme(theme);
+    localStorage.setItem('orchestrator-monitor-theme', theme);
+  });
   refreshEl.addEventListener('click', () => void refresh(true));
   bindProviders();
   settingsForm.addEventListener('submit', saveSettings);
@@ -1222,10 +1142,6 @@ function bind() {
   });
   settingsRolesEl.addEventListener('input', event => {
     if (event.target.matches('[data-setting-model]')) updateSettingsDraft(event);
-  });
-  themeEl.addEventListener('change', () => {
-    applyTheme(themeEl.value);
-    localStorage.setItem('orchestrator-monitor-theme', themeEl.value);
   });
   window.addEventListener('hashchange', applyHash);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) void refresh(); });
