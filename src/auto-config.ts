@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { z } from 'zod';
-import { readConfig, resolveProfile, routerConfig } from './catalog.js';
+import { readConfig, resolveProfile, routerConfig, routerKey } from './catalog.js';
 import { role, type Binding, type Role } from './contract.js';
 import { guard, Fault } from './protection.js';
 import { validateEndpoint } from './provider.js';
@@ -19,14 +19,14 @@ export function checkRouter(dir: string, requireKey = true) {
   let config;
   try { config = readConfig(dir); }
   catch { return { issue: { path, field: 'router', message: 'Create or repair config.json as a JSON object.' } }; }
-  const parsed = routerConfig.safeParse(config.router);
+  const parsed = routerConfig.safeParse(config.router ?? {});
   if (!parsed.success) {
     const field = parsed.error.issues[0]?.path.join('.');
     return { issue: { path, field: field ? `router.${field}` : 'router',
-      message: 'Set router.provider to opencode-go, router.model to jev-1.14, and router.key_env to an environment variable name.' } };
+      message: 'Repair Router settings in the local config. Use an HTTP(S) proxy address without credentials.' } };
   }
-  const key = process.env[parsed.data.key_env]?.trim();
-  if (!key && requireKey) return { issue: { path, field: 'router.key_env', message: `Set ${parsed.data.key_env} in the worker environment and restart the worker.` } };
+  const key = routerKey(parsed.data);
+  if (!key && requireKey) return { issue: { path, field: 'router.key_env', message: `Save the Router API key in Web settings or set ${parsed.data.key_env} in the process environment.` } };
   return { config: parsed.data, key };
 }
 

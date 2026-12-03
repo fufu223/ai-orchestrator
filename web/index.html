@@ -69,6 +69,22 @@
       <button id="settings-reload" class="outline-link" type="button">重新加载</button>
     </header>
     <p id="settings-feedback" class="settings-feedback" role="status"></p>
+    <section class="settings-section" aria-labelledby="router-title">
+      <div class="settings-section-head">
+        <div><h2 id="router-title">任务决策</h2><p>所有项目共用本机 OpenCode Go 配置。代理仅用于任务决策请求。</p></div>
+      </div>
+      <p id="router-status" class="settings-feedback" role="status"></p>
+      <form id="router-form">
+        <fieldset id="router-fields" class="settings-fields">
+          <div class="provider-grid">
+            <label class="field-label">OpenCode Go API Key<input id="router-api-key" type="password" maxlength="4096" autocomplete="new-password" spellcheck="false" placeholder="留空保留已保存的密钥"></label>
+            <label class="field-label">决策代理 URL<input id="router-proxy-url" type="url" maxlength="2048" placeholder="留空表示直连" autocomplete="off" spellcheck="false"></label>
+            <label class="field-label provider-wide"><span>密钥管理</span><span><input id="router-clear-key" type="checkbox"> 清除本机保存的密钥</span></label>
+          </div>
+        </fieldset>
+        <div class="settings-footer"><span id="router-key-state" class="settings-dirty"></span><button id="router-save" class="primary-button" type="submit">保存决策设置</button></div>
+      </form>
+    </section>
     <section class="settings-section" aria-labelledby="providers-title">
       <div class="settings-section-head">
         <div><h2 id="providers-title">供应商</h2><p>自定义 Base URL、协议和模型，不会显示已保存的密钥。</p></div>

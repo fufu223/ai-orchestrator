@@ -1,0 +1,103 @@
+name: Stable release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stable-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate stable tag
+    if: ${{ !github.event.deleted }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check version and main ancestry
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo '::error::Stable tags must use vMAJOR.MINOR.PATCH.'
+            exit 1
+          fi
+
+          tag_commit=$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")
+          if [[ "$tag_commit" != "$(git rev-parse HEAD)" ]]; then
+            echo '::error::The current tag differs from the commit that triggered the workflow.'
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$tag_commit" refs/remotes/origin/main; then
+            echo '::error::The tagged commit must be reachable from origin/main.'
+            exit 1
+          fi
+          if [[ "$RELEASE_TAG" != "v$(jq -er .version package.json)" ]]; then
+            echo '::error::The tag version must match the version in package.json.'
+            exit 1
+          fi
+
+  verify:
+    name: Run release checks
+    needs: validate
+    uses: ./.github/workflows/ci.yml
+
+  package:
+    name: Package Windows release
+    needs: verify
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24.x'
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Create ZIP and checksum
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: ./scripts/release-package.ps1 -Tag $env:RELEASE_TAG -OutputDirectory (Join-Path $env:RUNNER_TEMP 'release-assets')
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stable-windows-x64
+          path: ${{ runner.temp }}/release-assets/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: stable-windows-x64
+          path: release-assets
+      - name: Verify and publish release assets
+        working-directory: release-assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_REPOSITORY: ${{ github.repository }}
+        run: |
+          sha256sum --strict --check SHA256SUMS.txt
+          gh release create "$RELEASE_TAG" \
+            "ai-orchestrator-${RELEASE_TAG}-windows-x64.zip" SHA256SUMS.txt \
+            --repo "$RELEASE_REPOSITORY" --verify-tag --generate-notes --title "$RELEASE_TAG"

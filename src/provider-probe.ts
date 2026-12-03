@@ -3,6 +3,7 @@ import { configuredSecrets, envName, storedProbeKey } from './catalog.js';
 import { Fault, guard, redact } from './protection.js';
 import { authModes, endpointModes, modelEndpoint, protocols, providerAuth, providerHeaders, validateEndpoint } from './model-endpoint.js';
 import { requestBody, unpackReply } from './provider.js';
+import { directFetch } from './transport.js';
 
 const probe = z.strictObject({
   revision: z.string().regex(/^[a-f0-9]{64}$/), saved_id: z.string().trim().min(1).max(160).optional(),
@@ -63,7 +64,7 @@ export async function probeProvider(dir: string, action: 'models' | 'test', body
       ]);
       if (input.protocol === 'anthropic_messages') request.max_tokens = 32;
       if (input.protocol === 'gemini') request.generationConfig = { maxOutputTokens: 32 };
-      const reply = await jsonReply(await fetch(modelEndpoint(url, input.protocol, input.endpoint_mode, input.model), {
+      const reply = await jsonReply(await directFetch(modelEndpoint(url, input.protocol, input.endpoint_mode, input.model), {
         method: 'POST', redirect: 'error', signal, headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify(request)
       }));
       const result = unpackReply(input.protocol, reply);
@@ -82,7 +83,7 @@ export async function probeProvider(dir: string, action: 'models' | 'test', body
     const seen = new Set<string>();
     let truncated = false;
     for (let page = 0; page < 5; page++) {
-      const reply = await jsonReply(await fetch(endpoint, { redirect: 'error', signal, headers }));
+      const reply = await jsonReply(await directFetch(endpoint, { redirect: 'error', signal, headers }));
       const entries = input.protocol === 'gemini' ? reply?.models : reply?.data;
       if (!Array.isArray(entries)) throw new Fault('probe_response', '此服务的模型目录格式无法识别，可手动填写模型 ID。');
       for (const item of entries) {

@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import type { AddressInfo } from 'node:net';
 import type { DatabaseSync } from 'node:sqlite';
 import { ZodError } from 'zod';
-import { configuredSecrets, listProviders, listRoleModels, saveProvider, saveRoleModels } from '../catalog.js';
+import { configuredSecrets, listProviders, listRoleModels, listRouterSettings, saveProvider, saveRoleModels, saveRouterSettings } from '../catalog.js';
 import { Fault, redact } from '../protection.js';
 import { getTask, listTasks } from './read.js';
 import { probeProvider } from '../provider-probe.js';
@@ -98,9 +98,10 @@ export async function startWebServer(db: DatabaseSync, dir: string, options: Web
     const path = url.pathname;
     const providerSettings = path === '/api/settings/providers';
     const modelSettings = path === '/api/settings/models';
+    const routerSettings = path === '/api/settings/router';
     const probeAction = path === '/api/settings/providers/models' ? 'models'
       : path === '/api/settings/providers/test' ? 'test' : null;
-    if ((req.method === 'PUT' && (modelSettings || providerSettings)) || (req.method === 'POST' && probeAction)) {
+    if ((req.method === 'PUT' && (modelSettings || providerSettings || routerSettings)) || (req.method === 'POST' && probeAction)) {
       if (req.headers.origin !== `http://${authority}`) {
         sendError(res, 403, 'invalid_origin', '请在本机监控页面中保存模型设置。');
         return;
@@ -119,7 +120,7 @@ export async function startWebServer(db: DatabaseSync, dir: string, options: Web
           probesRunning++;
           try { sendJson(res, 200, await probeProvider(dir, probeAction, body), redactor(dir)); }
           finally { probesRunning--; }
-        } else sendJson(res, 200, providerSettings ? saveProvider(dir, body) : saveRoleModels(dir, body), redactor(dir));
+        } else sendJson(res, 200, routerSettings ? saveRouterSettings(dir, body) : providerSettings ? saveProvider(dir, body) : saveRoleModels(dir, body), redactor(dir));
       } catch (error) {
         if (error instanceof ZodError) sendError(res, 400, 'invalid_settings', '请检查角色和模型填写格式。');
         else if (error instanceof Fault) {
@@ -132,8 +133,8 @@ export async function startWebServer(db: DatabaseSync, dir: string, options: Web
       return;
     }
     if (req.method !== 'GET') { sendError(res, 405, 'method_not_allowed', '此接口不支持该请求方法。'); return; }
-    if (modelSettings || providerSettings) {
-      try { sendJson(res, 200, providerSettings ? listProviders(dir) : listRoleModels(dir), redactor(dir)); }
+    if (modelSettings || providerSettings || routerSettings) {
+      try { sendJson(res, 200, routerSettings ? listRouterSettings(dir) : providerSettings ? listProviders(dir) : listRoleModels(dir), redactor(dir)); }
       catch (error) {
         if (!(error instanceof Fault)) throw error;
         sendError(res, 503, error.code, error.message);

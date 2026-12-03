@@ -1,10 +1,10 @@
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
-import { dirname, isAbsolute, join } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkRole, checkRouter, rolesInOrder } from './auto-config.js';
-import { configHome, readConfig } from './catalog.js';
+import { configHome, defaultRouter, listRouterSettings, readConfig, saveRouterSettings } from './catalog.js';
 import { Fault } from './protection.js';
 
 const dir = configHome();
@@ -37,10 +37,25 @@ function show() {
 function configure() {
   const config = existsSync(configFile) ? readConfig(dir) : {};
   const next = { ...config,
-    router: config.router ?? { provider: 'opencode-go', model: 'jev-1.14', key_env: 'OPENCODE_GO_API_KEY' },
+    router: config.router ?? defaultRouter,
     roles: config.roles ?? (config.providers ? {} : { analysis: { base_url: 'https://provider.example.invalid/v1', api_key: '', model: 'your-model-id' } })
   };
   if (!Object.hasOwn(config, 'router') || !Object.hasOwn(config, 'roles')) save(configFile, next);
+}
+
+function connection() {
+  return { command: process.execPath, args: [fileURLToPath(new URL('./server.js', import.meta.url))],
+    env: { AI_ORCHESTRATOR_HOME: dir } };
+}
+
+function importRouterKey(proxyUrl?: string) {
+  configure();
+  const settings = listRouterSettings(dir);
+  const apiKey = settings.key_source === 'local' ? undefined : process.env[settings.key_env]?.trim();
+  if (!apiKey && settings.key_source !== 'local') throw new Fault('missing_key', `Set ${settings.key_env} before importing the Router key.`);
+  saveRouterSettings(dir, { revision: settings.revision, ...(apiKey ? { api_key: apiKey } : {}),
+    ...(proxyUrl === undefined ? {} : { proxy_url: proxyUrl }) });
+  console.log('Shared Router settings saved.');
 }
 
 function install() {
@@ -50,22 +65,34 @@ function install() {
   const current = run(['mcp', 'get', '--json', 'ai-orchestrator']);
   if (current.error) throw new Fault('install_failed', 'Could not run the Codex CLI. Make sure codex is installed and on PATH.');
   if (current.status === 0) {
+    const { command, args, env } = connection();
     const transport = JSON.parse(current.stdout).transport;
-    if (transport?.type === 'stdio' && typeof transport.command === 'string' && isAbsolute(transport.command) && !existsSync(transport.command)) {
-      throw new Fault('install_failed', `The existing Codex MCP command is missing: ${transport.command}. Update its command to ${process.execPath} and keep its environment settings.`);
+    const registeredArgs = Array.isArray(transport?.args) ? transport.args : [];
+    const registeredEnv = transport?.env ?? {};
+    if (transport?.type !== 'stdio' || typeof transport.command !== 'string' || resolve(transport.command) !== resolve(command) ||
+        JSON.stringify(registeredArgs) !== JSON.stringify(args) || registeredEnv.AI_ORCHESTRATOR_HOME !== env.AI_ORCHESTRATOR_HOME) {
+      throw new Fault('registration_mismatch', 'The existing MCP registration does not point to this shared local build. Replace it with `setup connection` output in user-level MCP settings.');
     }
-    console.log('Existing Codex MCP registration kept.');
+    console.log('Shared user-level Codex MCP registration is current.');
   } else {
-    const server = fileURLToPath(new URL('./server.js', import.meta.url));
-    const result = run(['mcp', 'add', 'ai-orchestrator', '--env', `AI_ORCHESTRATOR_HOME=${dir}`, '--', process.execPath, server]);
+    const { command, args, env } = connection();
+    const result = run(['mcp', 'add', 'ai-orchestrator', '--env', `AI_ORCHESTRATOR_HOME=${env.AI_ORCHESTRATOR_HOME}`, '--', command, ...args]);
     if (result.status !== 0) throw new Fault('install_failed', 'Codex did not register the MCP server. Check codex mcp add --help.');
   }
 }
 
 function main() {
   const [command, ...args] = process.argv.slice(2);
+  if (command === 'connection' && !args.length) {
+    console.log(JSON.stringify(connection(), null, 2));
+    return;
+  }
+  if (command === 'import-router-key' && (args.length === 0 || (args.length === 2 && args[0] === '--proxy'))) {
+    importRouterKey(args[1]);
+    return;
+  }
   if (!['install', 'configure', 'check'].includes(command))
-    throw new Fault('usage', 'Use npm run setup -- install|configure|check [--worktree <absolute path>] [--skip-model-config].');
+    throw new Fault('usage', 'Use npm run setup -- install|configure|check|connection|import-router-key [--proxy <url>].');
   let skip = false;
   let legacyWorktree = false;
   for (let i = 0; i < args.length; i++) {

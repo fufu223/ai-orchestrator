@@ -6,6 +6,7 @@ import { callView, effectiveStatus } from './tasks.js';
 import { Fault, fingerprint, guard } from './protection.js';
 import type { Role, Submit } from './contract.js';
 import { rolesInOrder } from './auto-config.js';
+import { directFetch, routerTransport } from './transport.js';
 
 const endpoint = 'https://opencode.ai/inference/go/systemone/v1/systemone';
 const questions: Record<Role, string> = {
@@ -22,7 +23,7 @@ const response = z.object({ model: z.string().optional(), answers: z.record(z.st
 export type Decision = { scores: Partial<Record<Role, number>>; selected: Role[]; adjustments: string[] };
 
 export async function routeTask(db: DatabaseSync, task: string, step: string, input: Submit, key: string,
-  retry: string | null, send: typeof fetch = fetch) {
+  retry: string | null, send?: typeof fetch, proxyUrl?: string) {
   const eligible = rolesInOrder.filter(role => input.mode === 'workspace_write' || role !== 'development');
   const body = { model: 'jev-1.14', state: JSON.stringify({ goal: input.goal, constraints: input.constraints,
     acceptance_criteria: input.acceptance_criteria, mode: input.mode }),
@@ -47,8 +48,10 @@ export async function routeTask(db: DatabaseSync, task: string, step: string, in
   const started = Date.now();
   let decision: Decision;
   let usage: string | null;
+  let transport: ReturnType<typeof routerTransport> | undefined;
   try {
-    const reply = await send(endpoint, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(45_000),
+    if (!send && proxyUrl) transport = routerTransport(proxyUrl);
+    const reply = await (send ?? transport?.send ?? directFetch)(endpoint, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(45_000),
       headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     if (!reply.ok) {
       void reply.body?.cancel().catch(() => {});
@@ -86,6 +89,8 @@ export async function routeTask(db: DatabaseSync, task: string, step: string, in
     db.prepare("UPDATE calls SET status='unknown',elapsed_ms=?,diagnostic=? WHERE id=?")
       .run(Date.now() - started, JSON.stringify(diagnostic), claim.id);
     return callView(byId(claim.id));
+  } finally {
+    await transport?.close();
   }
   return transaction(db, () => {
     const result = JSON.stringify(decision);

@@ -1,6 +1,6 @@
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { z } from 'zod';
 import { binding, role, type Binding, type Delegate, type Role } from './contract.js';
@@ -18,7 +18,26 @@ const connection = z.strictObject({
 });
 const directProfile = connection.extend({ alias: providerName.optional(), model: name,
   reasoning_effort: binding.shape.reasoning_effort });
-export const routerConfig = z.strictObject({ provider: z.literal('opencode-go'), model: z.literal('jev-1.14'), key_env: envName });
+export const defaultRouter = { provider: 'opencode-go', model: 'jev-1.14', key_env: 'OPENCODE_GO_API_KEY' } as const;
+const apiKey = z.string().trim().min(6).max(4096).regex(/^[\x21-\x7e]+$/);
+const proxyUrl = z.string().trim().max(2048).superRefine((value, ctx) => {
+  try {
+    const url = new URL(value);
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password ||
+        url.pathname !== '/' || value.includes('?') || value.includes('#')) throw new Error();
+  } catch {
+    ctx.addIssue({ code: 'custom', message: 'Use an HTTP(S) proxy URL with no credentials, path, query or fragment.' });
+  }
+}).transform(value => new URL(value).origin);
+export const routerConfig = z.strictObject({
+  provider: z.literal(defaultRouter.provider).default(defaultRouter.provider),
+  model: z.literal(defaultRouter.model).default(defaultRouter.model),
+  key_env: envName.default(defaultRouter.key_env),
+  api_key: apiKey.optional(),
+  proxy_url: proxyUrl.optional()
+});
+export type RouterConfig = z.output<typeof routerConfig>;
+export const routerKey = (router: RouterConfig) => router.api_key || process.env[router.key_env]?.trim();
 const models = z.union([
   z.array(name).min(1).transform(names => Object.fromEntries(names.map(n => [n, n])) as Record<string, string>),
   z.record(name, z.string().min(1).max(200))
@@ -40,7 +59,9 @@ type Connection = z.infer<typeof connection>;
 const revisionKey = randomBytes(32);
 
 export function configHome() {
-  return resolve(process.env.AI_ORCHESTRATOR_HOME || join(process.env.LOCALAPPDATA || join(homedir(), '.local', 'share'), 'ai-orchestrator'));
+  const override = process.env.AI_ORCHESTRATOR_HOME?.trim();
+  if (override && !isAbsolute(override)) throw new Fault('config_path', 'AI_ORCHESTRATOR_HOME must be an absolute path.');
+  return resolve(override || join(process.env.LOCALAPPDATA || join(homedir(), '.local', 'share'), 'ai-orchestrator'));
 }
 
 function parseConfig(raw: string) {
@@ -68,8 +89,8 @@ export function configuredSecrets(dir: string) {
   const secrets: string[] = [];
   try {
     const config = readConfig(dir);
-    const router = routerConfig.safeParse(config.router);
-    if (router.success) secrets.push(process.env[router.data.key_env] ?? '');
+    const router = z.object({ api_key: z.string().optional(), key_env: envName.optional() }).safeParse(config.router ?? {});
+    if (router.success) secrets.push(router.data.api_key?.trim() ?? '', process.env[router.data.key_env ?? defaultRouter.key_env]?.trim() ?? '');
     // Protect credentials even if another field makes the configuration invalid.
     for (const group of [config.roles, config.providers]) {
       if (!group || typeof group !== 'object') continue;
@@ -193,6 +214,49 @@ function modelSettingsView(settings: Settings, revision: string) {
 
 function staleSettings() {
   return new Fault('stale_settings', '设置已在别处更新，请重新读取后再保存。');
+}
+
+const routerUpdate = z.strictObject({
+  revision: z.string().regex(/^[0-9a-f]{64}$/),
+  api_key: apiKey.optional(), clear_api_key: z.boolean().default(false),
+  proxy_url: z.union([z.literal(''), proxyUrl]).optional()
+});
+
+function routerSettings(config: Record<string, unknown>): RouterConfig {
+  const parsed = routerConfig.safeParse(config.router ?? {});
+  if (!parsed.success) throw new Fault('router_unconfigured', 'Check the local Router settings.');
+  return parsed.data;
+}
+
+export function listRouterSettings(dir: string) {
+  const { config, revision } = readModelSettings(dir);
+  const router = routerSettings(config);
+  const envKey = process.env[router.key_env]?.trim();
+  return {
+    revision, provider: router.provider, model: router.model, key_env: router.key_env,
+    has_api_key: Boolean(router.api_key || envKey),
+    key_source: router.api_key ? 'local' : envKey ? 'environment' : 'missing',
+    proxy_url: router.proxy_url ?? ''
+  };
+}
+
+export function saveRouterSettings(dir: string, body: unknown) {
+  const input = routerUpdate.parse(body);
+  guard({ proxy_url: input.proxy_url }, 'router.settings', [...configuredSecrets(dir), input.api_key ?? '']);
+  const { config, revision } = readModelSettings(dir);
+  if (input.revision !== revision) throw staleSettings();
+  const router = routerSettings(config);
+  const nextRouter: RouterConfig = { ...router };
+  if (input.clear_api_key) delete nextRouter.api_key;
+  else if (input.api_key) nextRouter.api_key = input.api_key;
+  if (input.proxy_url !== undefined) {
+    if (input.proxy_url) nextRouter.proxy_url = input.proxy_url;
+    else delete nextRouter.proxy_url;
+  }
+  if (JSON.stringify(config.router ?? {}) !== JSON.stringify(nextRouter)) {
+    writeSettings(dir, { ...config, router: nextRouter }, revision);
+  }
+  return listRouterSettings(dir);
 }
 
 function writeSettings(dir: string, config: Record<string, unknown>, revision: string) {

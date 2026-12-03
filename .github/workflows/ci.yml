@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows / Node 24
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24.x'
+          cache: npm
+      - run: npm ci
+      - name: Build and test
+        run: npm test
+
+  docker:
+    name: Docker integration / Ubuntu
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24.x'
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Run Docker integration test
+        shell: bash
+        run: |
+          docker pull nginx:1.27-alpine
+          docker_path="$(command -v docker)"
+          test -x "$docker_path"
+          AI_ORCHESTRATOR_TEST_DOCKER="$docker_path" node --test test/automation.test.mjs

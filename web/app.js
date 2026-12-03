@@ -601,6 +601,7 @@ async function saveProvider(event) {
     });
     providerDialog.close();
     renderProviders();
+    if (router.data?.revision === editor.revision) router.data.revision = suppliers.data.revision;
     setProviderFeedback(providersFeedbackEl, '供应商已保存。', 'success');
     const rolesHadOtherRevision = settings.data && settings.data.revision !== editor.revision;
     await loadSettings(true, { preserveDraft: true, expectedRevision: suppliers.data.revision, rolesHadOtherRevision });
@@ -805,6 +806,70 @@ function requestMessage(error) {
   return `请求失败（HTTP ${error.status}）。${error.serverMessage ? ` ${error.serverMessage}` : ''}`;
 }
 
+const router = { data: null, busy: false };
+const routerForm = $('#router-form');
+const routerKeyEl = $('#router-api-key');
+const routerProxyEl = $('#router-proxy-url');
+const routerClearEl = $('#router-clear-key');
+const routerStatusEl = $('#router-status');
+
+function renderRouter() {
+  $('#router-fields').disabled = router.busy || !router.data;
+  $('#router-save').disabled = router.busy || !router.data;
+  routerClearEl.disabled = router.data?.key_source !== 'local';
+  routerKeyEl.disabled = routerClearEl.checked;
+  $('#router-key-state').textContent = router.data ? `${router.data.model} · ${
+    { local: '已保存本机密钥', environment: '使用进程环境变量', missing: '未配置密钥' }[router.data.key_source]}` : '';
+}
+
+async function loadRouter(reload = false) {
+  if (router.busy || (!reload && router.data)) return;
+  router.busy = true;
+  renderRouter();
+  try {
+    const previous = router.data;
+    const next = await api('/api/settings/router');
+    if (!previous || routerProxyEl.value === previous.proxy_url) routerProxyEl.value = next.proxy_url;
+    router.data = next;
+    setProviderFeedback(routerStatusEl);
+  } catch (error) {
+    setProviderFeedback(routerStatusEl, `无法读取决策设置。${requestMessage(error)}`, 'error');
+  } finally {
+    router.busy = false;
+    renderRouter();
+  }
+}
+
+async function saveRouter(event) {
+  event.preventDefault();
+  if (router.busy || !router.data) return;
+  const { revision } = router.data;
+  const apiKey = routerKeyEl.value.trim();
+  const clear = routerClearEl.checked;
+  const proxy = routerProxyEl.value.trim();
+  router.busy = true;
+  renderRouter();
+  try {
+    router.data = await api('/api/settings/router', {
+      method: 'PUT', body: JSON.stringify({ revision,
+        ...(clear ? { clear_api_key: true } : apiKey ? { api_key: apiKey } : {}),
+        ...(proxy !== router.data.proxy_url ? { proxy_url: proxy } : {}) })
+    });
+    if (settings.data?.revision === revision) settings.data.revision = router.data.revision;
+    if (suppliers.data?.revision === revision) suppliers.data.revision = router.data.revision;
+    routerKeyEl.value = '';
+    routerClearEl.checked = false;
+    routerProxyEl.value = router.data.proxy_url;
+    setProviderFeedback(routerStatusEl, '决策设置已保存。', 'success');
+  } catch (error) {
+    setProviderFeedback(routerStatusEl, error.status === 409
+      ? '决策设置已在别处更新。请重新加载并核对后保存。'
+      : `无法保存决策设置。${requestMessage(error)}`, 'error');
+  } finally {
+    router.busy = false;
+    renderRouter();
+  }
+}
 async function loadSettings(reload = false, { preserveDraft = false, expectedRevision, rolesHadOtherRevision = false } = {}) {
   if (settings.busy || (!reload && settings.data)) return;
   if (reload && !preserveDraft && settings.draft.size && !window.confirm('重新加载成功后将清除未保存的更改。继续吗？')) return;
@@ -842,6 +907,7 @@ async function saveSettings(event) {
       body: JSON.stringify({ revision, roles: Object.fromEntries(settings.draft) })
     });
     if (suppliers.data?.revision === revision) suppliers.data.revision = settings.data.revision;
+    if (router.data?.revision === revision) router.data.revision = settings.data.revision;
     settings.draft.clear();
     renderSettings();
     setSettingsFeedback('模型设置已保存。', 'success');
@@ -1062,7 +1128,7 @@ async function refresh(force = false) {
   state.now = Date.now();
   updateSync();
   if (state.route === 'settings') {
-    if (force) await Promise.all([loadSettings(), loadProviders()]);
+    if (force) await Promise.all([loadSettings(), loadProviders(), loadRouter()]);
     return;
   }
   if ((!state.auto || document.hidden) && !force) return;
@@ -1135,8 +1201,11 @@ function bind() {
   });
   refreshEl.addEventListener('click', () => void refresh(true));
   bindProviders();
+  routerForm.addEventListener('submit', saveRouter);
+  routerClearEl.addEventListener('change', renderRouter);
+  renderRouter();
   settingsForm.addEventListener('submit', saveSettings);
-  settingsReloadEl.addEventListener('click', () => void Promise.all([loadSettings(true), loadProviders(true)]));
+  settingsReloadEl.addEventListener('click', () => void Promise.all([loadSettings(true), loadProviders(true), loadRouter(true)]));
   settingsRolesEl.addEventListener('change', event => {
     if (event.target.matches('[data-setting-source]')) updateSettingsDraft(event);
   });

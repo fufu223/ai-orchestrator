@@ -51,7 +51,7 @@ function configured(db: DatabaseSync, dir: string, task: string, names: Role[], 
       issues, command: configureCommand });
     return null;
   }
-  return { bindings, key: router?.key };
+  return { bindings, key: router?.key, proxyUrl: router?.config?.proxy_url };
 }
 
 export function submitTask(db: DatabaseSync, dir: string, input: Submit) {
@@ -153,7 +153,7 @@ async function processTask(db: DatabaseSync, dir: string, task: string, send?: t
     if (!state.decision) {
       const config = configured(db, dir, task, ['analysis'], true);
       if (!config) return;
-      const result = await routeTask(db, task, id, input, config.key!, retry, send);
+      const result = await routeTask(db, task, id, input, config.key!, retry, send, config.proxyUrl);
       if (result.status !== 'done') { unknownCall(db, task, result); return; }
       continue;
     }

@@ -59,16 +59,17 @@ AI Orchestrator 是本机 Codex 的多模型任务编排器。它通过 MCP STDI
 - [Node.js 24 LTS](https://nodejs.org/dist/latest-v24.x/)（`24.12` 或更新的 `24.x`）
 - Codex CLI，用于注册 MCP Server
 
-## 快速开始
+## 安装稳定版与本地开发
+
+日常安装从 [GitHub Releases](https://github.com/fufu223/ai-orchestrator/releases) 选择正式版本，例如 `v1.0.0`，下载对应 Windows x64 ZIP 和 `SHA256SUMS.txt`。用 `Get-FileHash -Algorithm SHA256` 校验 ZIP 后解压，并从解压目录运行 `npm.cmd run setup -- connection`。将输出中的绝对路径配置到 MCP 宿主的用户级设置。启动 Worker 和 Web 设置页需要本机 Node 24。
+
+维护者在单独的开发工作树构建和测试。推送匹配项目版本、且指向 `main` 上提交的 `vMAJOR.MINOR.PATCH` 标签后，GitHub 先跑 Windows 回归与 Docker 集成测试，再打包并发布正式 ZIP。分支保护可将两个 CI 检查设为合并条件。开发工作树的启动路径可以注册一次并供本机所有业务项目共用。
 
 ```powershell
-git clone https://github.com/fufu223/ai-orchestrator.git
-cd ai-orchestrator
 npm.cmd ci
 npm.cmd run build
 npm.cmd test
-codex mcp add ai-orchestrator -- (Get-Command node.exe).Source (Resolve-Path dist/server.js).Path
-codex mcp get ai-orchestrator
+npm.cmd run setup -- connection
 ```
 
 | 命令 | 用途 |
@@ -174,7 +175,26 @@ npm.cmd run web
 }
 ```
 
-`router.key_env` 填写环境变量名称而不是密钥值，在启动 Worker 的 PowerShell 中设置 `$env:OPENCODE_GO_API_KEY = '<your-key>'`。远程端点要求 HTTPS，本机回环地址可用 HTTP。本地验证在 `runners.json` 中以工作树绝对路径为键配置 `check`（受信任命令）与 `test`（Docker 镜像）。
+可在任意项目外运行 `npm run setup -- connection`（Node 24），输出 MCP 宿主需要的 Node 可执行文件、服务入口和共享配置目录的绝对路径。把这组参数注册到宿主的用户级 MCP 设置一次。Codex 可以用 `npm run setup -- install` 注册。MCP、Worker 和 Web 使用同一个 `AI_ORCHESTRATOR_HOME`，默认是 `%LOCALAPPDATA%\ai-orchestrator`。业务项目只传各自的 Git 工作树绝对路径和任务目标。
+
+在 Web 的「模型设置 → 任务决策」保存 OpenCode Go API Key 和决策代理 URL。密钥保存在本机配置目录，API 仅返回密钥状态。留空保留已有密钥，可以用「清除本机保存的密钥」切回环境变量。`router.key_env` 是兼容选项，值为环境变量名称。已有环境变量可用 `npm run setup -- import-router-key -- --proxy http://127.0.0.1:7890` 迁入本机配置。省略 `--proxy` 保留已有代理配置。
+
+代理仅应用于 JEV 决策请求。角色模型、Web 读取供应商模型和连接测试均直连。使用系统级透明代理的环境由系统网络配置决定。本地验证在 `runners.json` 中以工作树绝对路径为键配置 `check`（受信任命令）与 `test`（Docker 镜像）。
+
+#### Windows 上的 `configuration_required` 排查
+
+角色通过 `key_env` 取密钥时，Worker 读取的是自己的进程环境。在 Windows 用户环境里新增或更新变量后，已打开的终端、桌面宿主和 Worker 可能仍保留旧环境。使用 Node 24 时，可以在启动 Worker 的同一个 PowerShell 窗口中导入已保存的变量。将变量名替换成角色配置中的 `key_env`。
+
+```powershell
+$env:OPENCODE_GO_API_KEY = [Environment]::GetEnvironmentVariable('OPENCODE_GO_API_KEY', 'User')
+if ([string]::IsNullOrWhiteSpace($env:OPENCODE_GO_API_KEY)) {
+  throw '请先在 Windows 用户环境中设置 OPENCODE_GO_API_KEY。'
+}
+npm.cmd run setup -- check
+npm.cmd run worker
+```
+
+先停止旧 Worker，再启动加载了变量的 Worker。`setup -- configure` 只补配置骨架并显示检查结果，需要手动提供凭据。`setup -- check` 将分析以外缺少配置的角色列为 `Optional`，因此即使命令成功退出，也要检查报错角色是否显示为 `Configured`。启动 Worker 后，用 `resolve_task` 的 `resume` 操作恢复原任务 ID。
 
 ## 工作流
 
