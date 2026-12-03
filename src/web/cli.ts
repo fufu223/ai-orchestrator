@@ -29,7 +29,7 @@ async function main() {
     return;
   }
   process.stdout.write(`AI Orchestrator monitor: ${server.url}\n`);
-  process.stdout.write('Local read-only view. Press Ctrl+C to stop.\n');
+  process.stdout.write('Local task monitor and role model settings. Press Ctrl+C to stop.\n');
   let closing = false;
   const stop = async () => {
     if (closing) return;

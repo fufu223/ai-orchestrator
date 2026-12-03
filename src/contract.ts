@@ -12,7 +12,7 @@ export const roleMap = z.partialRecord(role, binding);
 export const workflow = z.strictObject({ title: text, goal: text, worktree: text, idempotency_key: key,
   stages: z.array(role).min(1).max(5).refine(xs => new Set(xs).size === xs.length, 'Use each role once.'),
   overrides: roleMap.optional() });
-export type Binding = z.infer<typeof binding>;
+export type Binding = z.infer<typeof binding> & { profile?: 'direct' | 'catalog' };
 export type Role = z.infer<typeof role>;
 export const create = z.strictObject({
   title: text, goal: text, worktree: text, first_step: step, idempotency_key: key.optional()

@@ -36,7 +36,7 @@ export async function delegateModel(db: DatabaseSync, dir: string, input: Delega
   const previous = db.prepare('SELECT original_input FROM calls WHERE step_id=? ORDER BY attempt_no DESC LIMIT 1').get(step_id);
   const pinned = previous ? JSON.parse(String(previous.original_input)) as Delegate : undefined;
   const p = selectProvider(dir, { ...input, provider: input.provider ?? pinned?.provider, model: input.model ?? pinned?.model }, JSON.parse(String(step.snapshot)).root, binding);
-  const hash = fingerprint([task_id, step_id, fields.role, p.alias, p.baseURL, p.keyEnv, p.body]);
+  const hash = fingerprint([task_id, step_id, fields.role, p.alias, p.baseURL, p.keyEnv, p.body, ...p.transport]);
   const byId = (id: string) => db.prepare('SELECT * FROM calls WHERE id=?').get(id);
 
   const claim = transaction(db, () => {
@@ -72,8 +72,8 @@ export async function delegateModel(db: DatabaseSync, dir: string, input: Delega
   let result: string;
   let usage = null;
   try {
-    const reply = await claim.client.chat.completions.create(p.body);
-    const content = reply.choices?.[0]?.message?.content;
+    const reply = await claim.client();
+    const content = reply.content;
     if (typeof content !== 'string' || !content.trim() || content.length > 200000)
       throw new Fault('unusable_response', 'Model response empty or too large.');
     guard(content, 'response.content', p.secrets);

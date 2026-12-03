@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -331,6 +331,266 @@ test('monitor is loopback-only, read-only, redacts stored secrets and rejects ho
   const missing = await call('/api/tasks/00000000-0000-4000-8000-000000000000');
   assert.equal(missing.status, 404);
   await assert.rejects(startWebServer(f.db, f.home, { host: '0.0.0.0', port: 0 }), /loopback/);
+});
+
+test('health summarizes recent exceptions and task statuses', async t => {
+  const f = await fixture(t);
+  f.configure();
+  const queued = f.submitTaskWith(f.submitInput({ title: 'Queued' }));
+  const blocked = f.submitTaskWith(f.submitInput({ title: 'Blocked' }));
+  const failed = f.submitTaskWith(f.submitInput({ title: 'Failed' }));
+  const done = f.submitTaskWith(f.submitInput({ title: 'Done' }));
+  for (const [task, status] of [[blocked, 'blocked'], [failed, 'failed'], [done, 'done']]) {
+    f.db.prepare('UPDATE automation SET status=? WHERE task_id=?').run(status, task.task_id);
+  }
+  const { call } = await f.web();
+  const health = await call('/api/health');
+  assert.equal(health.status, 200);
+  assert.equal(health.body.ok, true);
+  assert.equal(health.body.tasks, 4);
+  assert.deepEqual(health.body.counts, { all: 4, active: 1, queued: 1, running: 0, blocked: 1, failed: 1, done: 1, open: 0 });
+  assert.deepEqual(new Set(health.body.exceptions.map(task => task.id)), new Set([blocked.task_id, failed.task_id]));
+  assert.equal((await call('/api/tasks?status=active')).body.tasks[0].id, queued.task_id);
+});
+
+test('model settings change new tasks while preserving credentials and pinned routes', async t => {
+  const f = await fixture(t);
+  const providers = { shared: { base_url: `${f.base}/v1`, api_key: roleKey, models: { fast: 'remote-fast' } } };
+  f.configure({ extra: { providers, default: 'shared/fast' } });
+  const configFile = join(f.home, 'config.json');
+  const original = JSON.parse(readFileSync(configFile, 'utf8'));
+  const { server, call } = await f.web();
+  const settingsPath = '/api/settings/models';
+  const put = (body, origin = server.url) => call(settingsPath, {
+    method: 'PUT', headers: { origin, 'content-type': 'application/json' }, body: JSON.stringify(body)
+  });
+  const modelRole = (result, role = 'analysis') => result.body.roles.find(item => item.role === role);
+  const initial = await call(settingsPath);
+  assert.equal(initial.status, 200);
+  assert.equal(initial.body.roles.length, 5);
+  assert.equal(modelRole(initial).base.model, 'mock-analysis');
+  assert.equal(modelRole(initial).selection, null);
+  assert.deepEqual(modelRole(initial, 'testing').base, { provider: 'shared', model: 'fast' });
+  assert.deepEqual(initial.body.providers, [{ provider: 'shared', models: ['fast'] }]);
+  assert.ok(!JSON.stringify(initial.body).includes(roleKey));
+  assert.ok(!JSON.stringify(initial.body).includes(f.base));
+  const update = { revision: initial.body.revision, roles: { analysis: { kind: 'direct', model: 'revised-model' } } };
+  for (const origin of ['https://example.invalid', 'null', '']) {
+    assert.equal((await put(update, origin)).status, 403);
+  }
+  assert.equal((await put({ ...update, roles: { router: { kind: 'direct', model: 'x' } } })).status, 400);
+  assert.equal((await put({ ...update, roles: { testing: { kind: 'catalog', provider: 'shared', model: 'missing' } } })).status, 400);
+  assert.equal((await put({ ...update, roles: { analysis: { kind: 'direct', model: roleKey } } })).status, 400);
+  assert.deepEqual(JSON.parse(readFileSync(configFile, 'utf8')), original);
+
+  const direct = await put(update);
+  assert.equal(direct.status, 200);
+  assert.equal(modelRole(direct).selection.model, 'revised-model');
+  assert.equal((await put(update)).status, 409);
+  assert.deepEqual(JSON.parse(readFileSync(configFile, 'utf8')), { ...original, role_models: update.roles });
+  const { client } = await f.startMCP();
+  const tool = async (name, args) => {
+    const result = await client.callTool({ name, arguments: args });
+    assert.ok(!result.isError, JSON.stringify(result.content));
+    return JSON.parse(result.content[0].text);
+  };
+  const pinned = await tool('start_workflow', {
+    title: 'Pinned direct selection', goal: 'Verify that this task keeps its original route.',
+    worktree: f.tree, idempotency_key: 'pinned-web-settings', stages: ['analysis']
+  });
+  const catalog = await put({ revision: direct.body.revision, roles: { analysis: { kind: 'catalog', provider: 'shared', model: 'fast' } } });
+  assert.equal(catalog.status, 200);
+  const automatic = f.submitTaskWith(f.submitInput());
+  assert.equal(await f.run(), true);
+  assert.equal((await call(`/api/tasks/${automatic.task_id}`)).body.task.status, 'done');
+  assert.equal(f.model.requests.at(-1).model, 'remote-fast');
+
+  const detail = await tool('resume_task', { task_id: pinned.task_id });
+  await tool('delegate_model', { task_id: pinned.task_id, step_id: detail.todo[0].id,
+    role: 'analysis', goal: 'Keep the original route.', question: 'Return the fixture response.' });
+  assert.equal(f.model.requests.at(-1).model, 'revised-model');
+  const reset = await put({ revision: catalog.body.revision, roles: { analysis: null } });
+  assert.equal(reset.status, 200);
+  assert.equal(modelRole(reset).selection, null);
+  assert.equal(modelRole(reset).base.model, 'mock-analysis');
+  assert.deepEqual(JSON.parse(readFileSync(configFile, 'utf8')), { ...original, role_models: {} });
+});
+
+test('Web providers reach their configured protocols through MCP delegation', async t => {
+  const f = await fixture(t);
+  const received = [];
+  const upstream = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    received.push({ url: req.url, headers: req.headers, body: JSON.parse(Buffer.concat(chunks).toString()) });
+    const usage = { input_tokens: 2, output_tokens: 3, total_tokens: 5 };
+    const payloads = {
+      '/v1/chat/completions': { choices: [{ message: { content: 'chat result' } }] },
+      '/custom-response': { output: [{ type: 'message', content: [{ type: 'output_text', text: 'responses result' }] }], usage },
+      '/v1/messages': { content: [{ type: 'thinking', thinking: 'hidden' }, { type: 'text', text: 'anthropic result' }], usage },
+      '/v1beta/models/vendor-model:generateContent': {
+        candidates: [{ content: { parts: [{ text: 'hidden', thought: true }, { text: 'gemini result' }] } }],
+        usageMetadata: { promptTokenCount: 2, candidatesTokenCount: 3, totalTokenCount: 5 }
+      }
+    };
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify(payloads[req.url]));
+  });
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => upstream.close(resolve)));
+  const upstreamBase = `http://127.0.0.1:${upstream.address().port}`;
+  const { server, call } = await f.web();
+  const route = '/api/settings/providers';
+  const put = (path, body, origin = server.url) => call(path, { method: 'PUT',
+    headers: { origin, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const initial = await call(route);
+  assert.deepEqual(initial.body.providers, []);
+  const { client } = await f.startMCP();
+  const tool = async (name, args) => {
+    const result = await client.callTool({ name, arguments: args });
+    assert.ok(!result.isError, JSON.stringify(result.content));
+    return JSON.parse(result.content[0].text);
+  };
+  const key = 'fixture-upstream-key';
+  const protocols = [
+    ['openai_chat', '/v1', 'base', 'none', '/v1/chat/completions', 'chat result'],
+    ['openai_responses', '/custom-response', 'full', 'auto', '/custom-response', 'responses result'],
+    ['anthropic_messages', '/v1', 'base', 'auto', '/v1/messages', 'anthropic result'],
+    ['gemini', '/v1beta', 'base', 'auto', '/v1beta/models/vendor-model:generateContent', 'gemini result']
+  ];
+  for (const [id, prefix, endpoint_mode, auth, requestPath, text] of protocols) {
+    const before = await call(route);
+    const provider = { label: `${id} fixture`, base_url: upstreamBase + prefix, protocol: id, endpoint_mode, auth,
+      models: [{ alias: 'fast', id: 'vendor-model' }], ...(auth === 'none' ? {} : { api_key: key }) };
+    const update = { revision: before.body.revision, id, provider };
+    assert.equal((await put(route, update, 'https://example.invalid')).status, 403);
+    const saved = await put(route, update);
+    assert.equal(saved.status, 200, JSON.stringify(saved.body));
+    assert.equal(saved.body.providers.find(entry => entry.id === id).has_api_key, auth !== 'none');
+    assert.ok(!JSON.stringify(saved.body).includes(key));
+    assert.equal((await put(route, update)).status, 409);
+    const rolePath = '/api/settings/models';
+    const configured = await put(rolePath, { revision: saved.body.revision,
+      roles: { analysis: { kind: 'catalog', provider: id, model: 'fast' } } });
+    assert.equal(configured.status, 200);
+    const task = await tool('create_task', { title: `Verify ${id}`, goal: 'Verify provider protocol.', worktree: f.tree,
+      first_step: { kind: 'model', description: 'Call the selected role model.' } });
+    const result = await tool('delegate_model', { ...task, role: 'analysis', goal: 'Check selected model.', question: 'Respond.' });
+    assert.equal(result.status, 'done', JSON.stringify(result));
+    assert.equal(result.result, text);
+    const request = received.at(-1);
+    assert.equal(request.url, requestPath);
+    if (id === 'openai_chat') {
+      assert.equal(request.headers.authorization, undefined);
+      assert.equal(request.body.model, 'vendor-model');
+      assert.equal(request.body.messages[1].role, 'user');
+    } else if (id === 'openai_responses') {
+      assert.equal(request.headers.authorization, `Bearer ${key}`);
+      assert.equal(request.body.model, 'vendor-model');
+      assert.equal(request.body.store, false);
+      assert.equal(typeof request.body.instructions, 'string');
+    } else if (id === 'anthropic_messages') {
+      assert.equal(request.headers['x-api-key'], key);
+      assert.equal(request.headers['anthropic-version'], '2023-06-01');
+      assert.equal(request.body.model, 'vendor-model');
+      assert.equal(request.body.messages.length, 1);
+    } else {
+      assert.equal(request.headers['x-goog-api-key'], key);
+      assert.equal(request.body.contents[0].role, 'user');
+      assert.ok(request.body.systemInstruction.parts[0].text);
+    }
+    const { api_key, ...edit } = provider;
+    assert.equal((await put(route, { revision: configured.body.revision, id,
+      provider: { ...edit, models: [{ alias: 'other', id: 'other-model' }] } })).body.error.code, 'model_in_use');
+    const edited = await put(route, { revision: configured.body.revision, id, provider: { ...edit, label: 'Edited label' } });
+    assert.equal(edited.status, 200);
+    assert.equal(edited.body.providers.find(entry => entry.id === id).has_api_key, auth !== 'none');
+    assert.ok(!JSON.stringify(edited.body).includes(key));
+  }
+  assert.equal(received.length, 4);
+});
+
+test('provider model discovery and probes use draft settings without storing credentials or tasks', async t => {
+  const f = await fixture(t);
+  const requests = [];
+  let failure = false;
+  const upstream = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const raw = Buffer.concat(chunks).toString();
+    requests.push({ url: req.url, method: req.method, headers: req.headers, body: raw ? JSON.parse(raw) : null });
+    res.setHeader('content-type', 'application/json');
+    if (failure) { res.writeHead(401); res.end(JSON.stringify({ error: { message: 'fixture-probe-secret' } })); return; }
+    const url = new URL(req.url, 'http://localhost');
+    if (req.method === 'GET') {
+      if (url.pathname === '/gemini/models') res.end(JSON.stringify(url.searchParams.has('pageToken')
+        ? { models: [{ name: 'models/second', displayName: 'Second', supportedGenerationMethods: ['generateContent'] }] }
+        : { models: [{ name: 'models/model-one', supportedGenerationMethods: ['generateContent'] },
+          { name: 'models/embed-only', supportedGenerationMethods: ['embedContent'] }], nextPageToken: 'next' }));
+      else res.end(JSON.stringify(url.searchParams.has('after_id') ? { data: [{ id: 'second' }], has_more: false }
+        : { data: [{ id: 'model-one' }, { id: 'model-one' }], ...(url.pathname === '/anthropic/models' ? { has_more: true, last_id: 'model-one' } : {}) }));
+    } else if (url.pathname.endsWith('/messages')) res.end(JSON.stringify({ content: [{ type: 'text', text: 'OK' }] }));
+    else if (url.pathname.endsWith('/responses')) res.end(JSON.stringify({ output: [{ type: 'message', content: [{ type: 'output_text', text: 'OK' }] }] }));
+    else if (url.pathname.includes(':generateContent')) res.end(JSON.stringify({ candidates: [{ content: { parts: [{ text: 'OK' }] } }] }));
+    else res.end(JSON.stringify({ choices: [{ message: { content: 'OK' } }] }));
+  });
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => { upstream.closeAllConnections(); return new Promise(resolve => upstream.close(resolve)); });
+  const base = `http://127.0.0.1:${upstream.address().port}`;
+  f.configure();
+  const original = readFileSync(join(f.home, 'config.json'), 'utf8');
+  const { server, call } = await f.web();
+  const post = (action, body, origin = server.url) => call(`/api/settings/providers/${action}`, {
+    method: 'POST', headers: { origin, 'content-type': 'application/json' }, body: JSON.stringify(body)
+  });
+  const providers = await call('/api/settings/providers');
+  const common = { revision: providers.body.revision, api_key: 'fixture-probe-secret', auth: 'auto', endpoint_mode: 'base' };
+  for (const [protocol, prefix, header] of [
+    ['openai_chat', '/chat', 'authorization'], ['openai_responses', '/responses', 'authorization'],
+    ['anthropic_messages', '/anthropic', 'x-api-key'], ['gemini', '/gemini', 'x-goog-api-key']
+  ]) {
+    const input = { ...common, protocol, base_url: base + prefix };
+    const discovered = await post('models', input);
+    assert.equal(discovered.status, 200, JSON.stringify(discovered.body));
+    assert.equal(discovered.body.models[0].id, 'model-one');
+    assert.equal(discovered.body.models.length, ['gemini', 'anthropic_messages'].includes(protocol) ? 2 : 1);
+    assert.equal(requests.at(-1).headers[header], header === 'authorization' ? 'Bearer fixture-probe-secret' : 'fixture-probe-secret');
+    const tested = await post('test', { ...input, model: 'model-one' });
+    assert.equal(tested.status, 200, JSON.stringify(tested.body));
+    assert.equal(tested.body.reply, 'OK');
+    assert.equal(tested.body.model, 'model-one');
+    assert.ok(tested.body.elapsed_ms >= 0);
+    const full = { ...input, endpoint_mode: 'full', base_url: base + requests.at(-1).url };
+    assert.equal((await post('models', full)).status, 200);
+  }
+  const noAuth = { ...common, api_key: undefined, protocol: 'openai_chat', auth: 'none', base_url: base + '/chat' };
+  assert.equal((await post('test', { ...noAuth, model: 'model-one' })).status, 200);
+  assert.equal(requests.at(-1).headers.authorization, undefined);
+  assert.equal(readFileSync(join(f.home, 'config.json'), 'utf8'), original);
+  assert.equal(f.db.prepare('SELECT count(*) AS total FROM tasks').get().total, 0);
+  const count = requests.length;
+  assert.equal((await post('test', { ...noAuth, model: 'model-one' }, 'https://example.invalid')).status, 403);
+  assert.equal((await post('test', noAuth)).status, 400);
+  assert.equal((await post('models', { ...noAuth, auth: 'auto' })).status, 400);
+  assert.equal(requests.length, count);
+  failure = true;
+  const rejected = await post('test', { ...noAuth, model: 'model-one' });
+  assert.equal(rejected.status, 502);
+  assert.match(rejected.body.error.message, /HTTP 401/);
+  assert.equal(JSON.stringify(rejected.body).includes('fixture-probe-secret'), false);
+  failure = false;
+  const provider = { label: 'Saved supplier', base_url: base + '/chat', protocol: 'openai_chat', auth: 'auto', endpoint_mode: 'base',
+    api_key: common.api_key, models: [{ alias: 'fast', id: 'model-one' }] };
+  const saved = await call('/api/settings/providers', { method: 'PUT', headers: { origin: server.url, 'content-type': 'application/json' },
+    body: JSON.stringify({ revision: common.revision, id: 'saved', provider }) });
+  assert.equal(saved.status, 200);
+  const input = { ...common, api_key: undefined, saved_id: 'saved', base_url: provider.base_url, protocol: 'openai_chat', revision: saved.body.revision };
+  assert.equal((await post('test', { ...input, model: 'model-one' })).status, 200);
+  assert.equal(requests.at(-1).headers.authorization, 'Bearer fixture-probe-secret');
+  const finalCount = requests.length;
+  assert.equal((await post('models', { ...input, base_url: base + '/changed' })).status, 400);
+  assert.equal((await post('models', { ...input, revision: common.revision })).status, 409);
+  assert.equal(requests.length, finalCount);
 });
 
 test('a version 4 database migrates to version 5 and backfills task creation time', async t => {

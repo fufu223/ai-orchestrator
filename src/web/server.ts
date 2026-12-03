@@ -4,9 +4,11 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { AddressInfo } from 'node:net';
 import type { DatabaseSync } from 'node:sqlite';
-import { configuredSecrets } from '../catalog.js';
-import { redact } from '../protection.js';
+import { ZodError } from 'zod';
+import { configuredSecrets, listProviders, listRoleModels, saveProvider, saveRoleModels } from '../catalog.js';
+import { Fault, redact } from '../protection.js';
 import { getTask, listTasks } from './read.js';
+import { probeProvider } from '../provider-probe.js';
 
 const assetRoot = fileURLToPath(new URL('../../web/', import.meta.url));
 const assets = new Map<string, { file: string; type: string }>([
@@ -55,27 +57,94 @@ function sendError(res: ServerResponse, status: number, code: string, message: s
   send(res, status, 'application/json; charset=utf-8', JSON.stringify({ error: { code, message } }));
 }
 
+async function readSettingsBody(req: IncomingMessage): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+    size += chunk.length;
+    if (size > 32768) {
+      req.resume();
+      throw new Fault('payload_too_large', '模型设置请求过大。');
+    }
+    chunks.push(chunk);
+  }
+  try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); }
+  catch { throw new Fault('invalid_json', '请求必须是有效的 JSON。'); }
+}
+
 export async function startWebServer(db: DatabaseSync, dir: string, options: WebOptions = {}): Promise<WebServer> {
   const host = options.host ?? '127.0.0.1';
   if (!['127.0.0.1', '::1', 'localhost'].includes(host))
     throw new Error('The monitor only binds to a loopback address (127.0.0.1 or ::1).');
   const log = options.log ?? (() => {});
+  let probesRunning = 0;
   const server = createServer((req, res) => {
-    try { route(req, res); }
-    catch (error) {
+    void route(req, res).catch(error => {
+      if (req.aborted || res.destroyed) return;
       log(`monitor request failed: ${(error as Error).name}`);
-      if (!res.headersSent) sendError(res, 500, 'internal_error', 'The monitor could not read local task storage.');
+      if (!res.headersSent) sendError(res, 500, 'internal_error', '无法读取或更新本机数据。');
       else res.destroy();
-    }
+    });
   });
-  function route(req: IncomingMessage, res: ServerResponse) {
-    if (req.method !== 'GET') { sendError(res, 405, 'method_not_allowed', 'The monitor is read-only.'); return; }
+  async function route(req: IncomingMessage, res: ServerResponse) {
+    const port = (server.address() as AddressInfo).port;
+    const authority = req.headers.host?.toLowerCase();
+    if (!authority || !['127.0.0.1', '[::1]', 'localhost'].some(name =>
+      authority === `${name}:${port}` || (port === 80 && authority === name))) {
+      sendError(res, 403, 'invalid_host', '请使用本机监控地址。');
+      return;
+    }
     const url = new URL(req.url ?? '/', 'http://localhost');
     const path = url.pathname;
+    const providerSettings = path === '/api/settings/providers';
+    const modelSettings = path === '/api/settings/models';
+    const probeAction = path === '/api/settings/providers/models' ? 'models'
+      : path === '/api/settings/providers/test' ? 'test' : null;
+    if ((req.method === 'PUT' && (modelSettings || providerSettings)) || (req.method === 'POST' && probeAction)) {
+      if (req.headers.origin !== `http://${authority}`) {
+        sendError(res, 403, 'invalid_origin', '请在本机监控页面中保存模型设置。');
+        return;
+      }
+      if (req.headers['content-type']?.split(';')[0]?.trim().toLowerCase() !== 'application/json') {
+        sendError(res, 415, 'unsupported_media_type', '模型设置请求必须使用 JSON。');
+        return;
+      }
+      try {
+        const body = await readSettingsBody(req);
+        if (probeAction) {
+          if (probesRunning >= 2) {
+            sendError(res, 429, 'probe_busy', '已有连接检查正在进行，请稍后重试。');
+            return;
+          }
+          probesRunning++;
+          try { sendJson(res, 200, await probeProvider(dir, probeAction, body), redactor(dir)); }
+          finally { probesRunning--; }
+        } else sendJson(res, 200, providerSettings ? saveProvider(dir, body) : saveRoleModels(dir, body), redactor(dir));
+      } catch (error) {
+        if (error instanceof ZodError) sendError(res, 400, 'invalid_settings', '请检查角色和模型填写格式。');
+        else if (error instanceof Fault) {
+          const status = error.code === 'stale_settings' ? 409 : error.code === 'provider_unconfigured' ? 503
+            : error.code === 'payload_too_large' ? 413 : error.code === 'probe_timeout' ? 504
+              : ['probe_upstream', 'probe_response', 'probe_network'].includes(error.code) ? 502 : 400;
+          sendError(res, status, error.code, error.code === 'sensitive_data' ? '模型设置中不能包含凭据。' : error.message);
+        } else throw error;
+      }
+      return;
+    }
+    if (req.method !== 'GET') { sendError(res, 405, 'method_not_allowed', '此接口不支持该请求方法。'); return; }
+    if (modelSettings || providerSettings) {
+      try { sendJson(res, 200, providerSettings ? listProviders(dir) : listRoleModels(dir), redactor(dir)); }
+      catch (error) {
+        if (!(error instanceof Fault)) throw error;
+        sendError(res, 503, error.code, error.message);
+      }
+      return;
+    }
     const scrub = redactor(dir);
     if (path === '/api/health') {
       const count = db.prepare('SELECT count(*) AS value FROM tasks').get() as { value: number };
-      sendJson(res, 200, { ok: true, tasks: Number(count.value), now: Date.now() }, scrub);
+      const data = listTasks(db, { status: 'exceptions', limit: 6 });
+      sendJson(res, 200, { ok: true, tasks: Number(count.value), now: data.generated_at, counts: data.counts, exceptions: data.tasks }, scrub);
       return;
     }
     if (path === '/api/tasks') {

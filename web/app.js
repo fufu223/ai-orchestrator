@@ -16,11 +16,13 @@ const CATEGORY_LABELS = { verified: '已验证', observation: '观察', decision
 const MODE_LABELS = { workspace_write: '自动 · 可写工作树', read_only: '自动 · 只读' };
 
 const state = {
-  tasks: [], counts: {}, total: 0, filter: 'all', q: '',
+  tasks: [], counts: {}, filter: 'all', q: '',
   selectedId: null, detail: null, detailError: null,
   expanded: new Set(), expandedFor: null,
+  route: 'health',
+  health: null, healthError: null,
   auto: localStorage.getItem('orchestrator-monitor-auto') !== 'off',
-  lastSync: null, error: null, busy: false, loading: true, now: Date.now()
+  lastTasksSync: null, lastHealthSync: null, taskError: null, loading: true, now: Date.now()
 };
 
 const $ = (selector, root = document) => root.querySelector(selector);
@@ -33,6 +35,28 @@ const syncEl = $('#sync-state');
 const syncTextEl = $('#sync-text');
 const autoEl = $('#auto-refresh');
 const refreshEl = $('#refresh-now');
+const healthView = $('#health-view');
+const tasksView = $('#tasks-view');
+const settingsView = $('#settings-view');
+const healthServiceEl = $('#health-service');
+const healthCountsEl = $('#health-counts');
+const healthExceptionsEl = $('#health-exceptions');
+const settingsForm = $('#settings-form');
+const settingsRolesEl = $('#settings-roles');
+const settingsFeedbackEl = $('#settings-feedback');
+const settingsDirtyEl = $('#settings-dirty');
+const settingsSaveEl = $('#settings-save');
+const settingsReloadEl = $('#settings-reload');
+const providersListEl = $('#providers-list');
+const providersFeedbackEl = $('#providers-feedback');
+const providersReloadEl = $('#providers-reload');
+const providerAddEl = $('#provider-add');
+const providerDialog = $('#provider-dialog');
+const providerForm = $('#provider-form');
+const providerModelsEl = $('#provider-models');
+const providerFeedbackEl = $('#provider-feedback');
+const providerConflictEl = $('#provider-refresh-draft');
+const themeEl = $('#theme');
 
 const ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 const esc = value => String(value ?? '').replace(/[&<>"']/g, ch => ESC[ch]);
@@ -76,13 +100,15 @@ function tokens(usage) {
 }
 
 function renderFilters() {
+  const focused = filtersEl.contains(document.activeElement) ? document.activeElement.dataset.filter : null;
   filtersEl.innerHTML = FILTERS.map(filter => {
     const count = state.counts[filter.key] ?? 0;
-    return `<button type="button" class="filter ${state.filter === filter.key ? 'is-active' : ''}" role="tab"
-      aria-selected="${state.filter === filter.key}" data-filter="${filter.key}">
+    return `<button type="button" class="filter ${state.filter === filter.key ? 'is-active' : ''}"
+      aria-pressed="${state.filter === filter.key}" data-filter="${filter.key}">
       ${filter.label}<span class="filter-count">${count}</span></button>`;
   }).join('');
   totalEl.textContent = String(state.counts.all ?? 0);
+  if (focused) $(`[data-filter="${focused}"]`, filtersEl)?.focus({ preventScroll: true });
 }
 
 function progressDots(done, total) {
@@ -106,7 +132,7 @@ function taskItem(task) {
   const stepInfo = hasStep
     ? `<span class="task-step">${esc(phase)}</span>${roleBadge(task.role)}`
     : `<span class="task-step">等待 Worker 领取</span>`;
-  return `<button type="button" role="listitem" class="task ${state.selectedId === task.id ? 'is-selected' : ''}" data-task="${esc(task.id)}"
+  return `<div role="listitem"><a class="task ${state.selectedId === task.id ? 'is-selected' : ''}" href="${taskHref(task.id)}" ${state.selectedId === task.id ? 'aria-current="page"' : ''}
     title="创建 ${esc(formatFull(task.created))} · 更新 ${esc(formatFull(task.updated))}">
     <div class="task-top">
       <span class="status-dot is-${esc(task.status)}"></span>
@@ -119,7 +145,7 @@ function taskItem(task) {
       <span class="task-id">${esc(task.short_id)}…</span>
       <span class="task-created">创建 ${esc(formatShort(task.created))}</span>
     </div>
-  </button>`;
+  </a></div>`;
 }
 
 function renderList() {
@@ -129,11 +155,17 @@ function renderList() {
     return;
   }
   if (!state.tasks.length) {
+    if (state.taskError) {
+      listEl.innerHTML = `<div class="list-empty">无法读取任务列表。${esc(requestMessage(state.taskError))}</div>`;
+      return;
+    }
     const filtered = state.q || state.filter !== 'all';
     listEl.innerHTML = `<div class="list-empty">${filtered ? '没有匹配当前筛选的任务。' : '暂无任务。<br>提交任务后会自动出现在这里。'}</div>`;
     return;
   }
+  const focusedHref = listEl.contains(document.activeElement) ? document.activeElement.getAttribute('href') : null;
   listEl.innerHTML = state.tasks.map(taskItem).join('');
+  if (focusedHref) [...listEl.querySelectorAll('a')].find(link => link.getAttribute('href') === focusedHref)?.focus({ preventScroll: true });
   listEl.scrollTop = scroll;
 }
 
@@ -268,12 +300,12 @@ function jevHtml(d) {
     </div>
     ${router.diagnostic ? `<div class="diag"><span class="diag-code">${esc(router.diagnostic.code)}</span>${esc(router.diagnostic.message)}</div>` : ''}` : '';
 
-  return `<section class="panel">
-    <div class="panel-head"><h2>JEV 决策与模型路由</h2><span class="spacer"></span>
+  return `<details class="panel secondary-disclosure" data-section="jev" ${state.expanded.has('section:jev') ? 'open' : ''}>
+    <summary class="panel-head"><span class="chevron" aria-hidden="true">›</span><h2>JEV 决策与模型路由</h2><span class="spacer"></span>
       <span class="tag">${automatic ? '自动工作流' : '手动工作流'}</span>
       ${automatic && !router ? '<span class="tag">JEV 未调用</span>' : ''}
       ${router ? `<span class="tag">${esc(router.model)}</span>` : ''}
-    </div>
+    </summary>
     <div class="panel-body">
       <div class="jev-grid ${bindings.length ? '' : 'is-single'}">
         <div>${left}</div>
@@ -287,7 +319,7 @@ function jevHtml(d) {
           : '本任务走手动工作流，没有 JEV 决策记录；阶段由 Codex 通过 MCP 调用推进，模型调用只在手动委派时发生。'}</span>
       </div>
     </div>
-  </section>`;
+  </details>`;
 }
 
 function callHtml(call) {
@@ -396,11 +428,11 @@ function workerHtml(d) {
       <div>${esc(call.diagnostic?.message ?? '上游调用状态未知，可能已计费。')}${call.retryable ? ' 需要用户明确授权后重试。' : ' 该调用不可自动重试。'}</div>
     </div>`).join('');
   const retryBlocks = retries.map(call => `<div class="event"><div class="event-head"><span class="event-cat">重试</span><span>${esc(call.role)} 第 ${call.attempt_no} 次调用 · ${esc(call.provider)} / ${esc(call.model)}</span></div><div class="event-meta">${esc(formatFull(call.started))}</div></div>`).join('');
-  return `<section class="panel">
-    <div class="panel-head"><h2>Worker 与执行环境</h2><span class="spacer"></span>
+  return `<details class="panel secondary-disclosure" data-section="worker" ${state.expanded.has('section:worker') ? 'open' : ''}>
+    <summary class="panel-head"><span class="chevron" aria-hidden="true">›</span><h2>Worker 与执行环境</h2><span class="spacer"></span>
       ${worker.automatic ? `<span class="tag">${worker.alive ? 'Worker 在线' : 'Worker 未运行'}</span>` : '<span class="tag">手动</span>'}
       ${worker.repairs ? `<span class="tag">已修复 ${worker.repairs} 次</span>` : ''}
-    </div>
+    </summary>
     <div class="panel-body">
       <div class="worker-grid">
         <div class="worker-item"><dt>执行进程</dt><dd>${esc(workerState)}</dd></div>
@@ -413,45 +445,43 @@ function workerHtml(d) {
         ${retryBlocks ? `<div class="worker-item full"><dt>重试记录</dt><dd>${retryBlocks}</dd></div>` : ''}
       </div>
     </div>
-  </section>`;
+  </details>`;
 }
 
 function eventsHtml(d) {
   if (!d.events.length) {
-    return `<section class="panel"><div class="panel-head"><h2>事件记录</h2></div><div class="panel-body"><p class="hint">暂无事件记录。</p></div></section>`;
+    return `<details class="panel secondary-disclosure" data-section="events" ${state.expanded.has('section:events') ? 'open' : ''}><summary class="panel-head"><span class="chevron" aria-hidden="true">›</span><h2>事件记录</h2></summary><div class="panel-body"><p class="hint">暂无事件记录。</p></div></details>`;
   }
   const stepLabel = stepId => {
     const node = d.lifecycle.find(item => item.step_id === stepId);
     return node ? node.label : '—';
   };
-  return `<section class="panel">
-    <div class="panel-head"><h2>事件记录</h2><span class="spacer"></span><span class="tag">${d.events.length} 条</span></div>
+  return `<details class="panel secondary-disclosure" data-section="events" ${state.expanded.has('section:events') ? 'open' : ''}>
+    <summary class="panel-head"><span class="chevron" aria-hidden="true">›</span><h2>事件记录</h2><span class="spacer"></span><span class="tag">${d.events.length} 条</span></summary>
     <div class="panel-body"><div class="events-table">${d.events.map(event => `<div class="events-row">
       <span class="ev-time">${esc(formatShort(event.created))}</span>
       <span class="ev-summary"><span class="event-cat is-${esc(event.category)}">${esc(CATEGORY_LABELS[event.category] ?? event.category)}</span> ${esc(event.summary)}</span>
       <span class="ev-step">${esc(stepLabel(event.step_id))}</span>
     </div>`).join('')}</div></div>
-  </section>`;
+  </details>`;
 }
 
 function renderDetail(resetScroll = false) {
   const scroll = detailEl.scrollTop;
   if (!state.selectedId) { detailEl.innerHTML = emptyDetail(); return; }
-  if (state.detailError) {
-    detailEl.innerHTML = `<div class="detail-inner"><div class="banner">
-      <svg class="banner-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 8v5M12 16.5v.5"/><path d="M10.3 4.3 3.6 16a2 2 0 0 0 1.7 3h13.4a2 2 0 0 0 1.7-3L13.7 4.3a2 2 0 0 0-3.4 0Z"/></svg>
-      <div><h3>无法读取任务详情</h3><p>${esc(state.detailError.message)}</p></div>
-    </div><button class="ghost-button" type="button" id="retry-detail">重试</button></div>`;
-    $('#retry-detail')?.addEventListener('click', () => void loadDetail(state.selectedId));
-    return;
-  }
+  const error = state.detailError;
+  const warning = error ? `<div class="banner" role="status"><div><h3>${state.detail ? '任务详情刷新失败' : '无法读取任务详情'}</h3>
+    <p>${esc(error.status === 404 ? '找不到该任务。' : requestMessage(error))}</p><button class="ghost-button" type="button" id="retry-detail">重试</button></div></div>` : '';
   const d = state.detail;
   if (!d) {
-    detailEl.innerHTML = `<div class="detail-inner"><div class="skeleton"><div class="bar short"></div><div class="bar tall"></div><div class="bar"></div><div class="bar tall"></div></div></div>`;
+    detailEl.innerHTML = `<div class="detail-inner">${warning || '<div class="skeleton"><div class="bar short"></div><div class="bar tall"></div><div class="bar"></div><div class="bar tall"></div></div>'}</div>`;
+    attachDetailEvents();
+    if (resetScroll) detailEl.scrollTop = 0;
     return;
   }
   detailEl.innerHTML = `<div class="detail-inner">
-    ${headHtml(d)}${blockerHtml(d.blocker)}${goalHtml(d)}${jevHtml(d)}${timelineHtml(d)}${workerHtml(d)}${eventsHtml(d)}
+    ${warning}${headHtml(d)}${blockerHtml(d.blocker)}${goalHtml(d)}${timelineHtml(d)}
+    ${jevHtml(d)}${workerHtml(d)}${eventsHtml(d)}
   </div>`;
   detailEl.scrollTop = resetScroll ? 0 : scroll;
   attachDetailEvents();
@@ -459,9 +489,11 @@ function renderDetail(resetScroll = false) {
 }
 
 function attachDetailEvents() {
-  detailEl.querySelectorAll('details.node-card').forEach(node => {
+  $('#retry-detail')?.addEventListener('click', () => void loadDetail(state.selectedId));
+  detailEl.querySelectorAll('details.node-card, details[data-section]').forEach(node => {
     node.addEventListener('toggle', () => {
-      const id = node.dataset.step;
+      if (!node.isConnected) return;
+      const id = node.dataset.step ?? `section:${node.dataset.section}`;
       if (!id) return;
       if (node.open) state.expanded.add(id); else state.expanded.delete(id);
     });
@@ -479,6 +511,544 @@ function attachDetailEvents() {
   });
 }
 
+const settings = { data: null, draft: new Map(), busy: false, stale: false };
+const suppliers = { data: null, busy: false, editor: null, probing: false };
+const probeFeedbackEl = $('#provider-probe-feedback');
+const providerPresets = {
+  openai_chat: { label: 'OpenAI Chat Completions', url: 'https://api.openai.com/v1', path: '/chat/completions' },
+  openai_responses: { label: 'OpenAI Responses', url: 'https://api.openai.com/v1', path: '/responses' },
+  anthropic_messages: { label: 'Anthropic Messages', url: 'https://api.anthropic.com/v1', path: '/messages' },
+  gemini: { label: 'Gemini', url: 'https://generativelanguage.googleapis.com/v1beta', path: '/models/{model}:generateContent' }
+};
+
+function setProviderFeedback(element, message = '', kind = '') {
+  element.className = `settings-feedback${kind ? ` is-${kind}` : ''}`;
+  element.textContent = message;
+}
+
+function renderProviderControls() {
+  const busy = suppliers.busy || settings.busy || suppliers.probing;
+  providerAddEl.disabled = busy || !suppliers.data;
+  providersReloadEl.disabled = busy;
+  providersListEl.querySelectorAll('button').forEach(button => { button.disabled = busy; });
+  $('#provider-fields').disabled = busy;
+  $('#provider-save').disabled = busy || Boolean(suppliers.editor?.stale);
+  $('#provider-cancel').disabled = busy;
+  $('#provider-cancel-bottom').disabled = busy;
+  providerConflictEl.hidden = !suppliers.editor?.stale;
+  providerConflictEl.disabled = busy;
+}
+
+function renderProviders() {
+  if (!suppliers.data) return;
+  const list = suppliers.data.providers;
+  providersListEl.innerHTML = list.length ? list.map((provider, index) => `
+    <article class="provider-card">
+      <div class="provider-card-head">
+        <div><h3>${esc(provider.label)}</h3><code>${esc(provider.id)}</code></div>
+        <button class="outline-link" type="button" data-edit-provider="${index}" aria-label="编辑 ${esc(provider.label)}">编辑</button>
+      </div>
+      <p class="provider-meta">${esc(providerPresets[provider.protocol]?.label ?? provider.protocol)} · ${provider.models.length} 个模型</p>
+      <p class="provider-address mono">${esc(provider.base_url)}</p>
+    </article>`).join('') : '<p class="overview-empty">还没有供应商。新增后，可在角色模型中选择对应模型。</p>';
+  renderProviderControls();
+}
+
+async function loadProviders(reload = false) {
+  if (suppliers.busy || (!reload && suppliers.data)) return;
+  suppliers.busy = true;
+  renderSettingsControls();
+  setProviderFeedback(providersFeedbackEl, '正在读取供应商…');
+  try {
+    suppliers.data = await api('/api/settings/providers');
+    renderProviders();
+    setProviderFeedback(providersFeedbackEl);
+  } catch (error) {
+    setProviderFeedback(providersFeedbackEl, `无法读取供应商。${requestMessage(error)}`, 'error');
+  } finally {
+    suppliers.busy = false;
+    renderSettingsControls();
+  }
+}
+
+function updateProviderHints() {
+  const protocol = $('#provider-protocol').value;
+  const full = $('#provider-endpoint-mode').value === 'full';
+  const preset = providerPresets[protocol];
+  $('#provider-url-label').textContent = full ? '完整端点' : 'Base URL';
+  $('#provider-base-url').placeholder = full ? `${preset.url}${preset.path}` : preset.url;
+  $('#provider-url-hint').textContent = full ? '直接使用该地址，不追加路径。Gemini 可在路径中用 {model}。' : `自动追加 ${preset.path}`;
+  const noAuth = $('#provider-auth').value === 'none';
+  const useEnv = Boolean($('#provider-key-env').value.trim());
+  $('#provider-env-field').hidden = noAuth;
+  $('#provider-key-field').hidden = noAuth || useEnv;
+  const keyField = $('#provider-api-key');
+  keyField.disabled = noAuth || useEnv;
+  $('#provider-key-hint').textContent = suppliers.editor?.original?.has_api_key
+    ? '留空保留已保存的密钥。修改请求地址时请重新填写。'
+    : '填写密钥，或使用上方的环境变量。';
+}
+
+function updateModelControls() {
+  const count = providerModelsEl.children.length;
+  $('#provider-model-add').disabled = count >= 50;
+  providerModelsEl.querySelectorAll('[data-remove-model]').forEach(button => { button.disabled = count < 2; });
+  providerModelsEl.querySelectorAll('[data-test-model]').forEach(button => {
+    button.disabled = !$('[data-model-id]', button.closest('.provider-model-row')).value.trim();
+  });
+}
+
+function addModelRow(model = {}, focus = false) {
+  if (providerModelsEl.children.length >= 50) return;
+  const row = document.createElement('div');
+  row.className = 'provider-model-row';
+  row.innerHTML = `
+    <label class="field-label">模型别名 <input data-model-alias required maxlength="160" placeholder="例如 fast" autocomplete="off" value="${esc(model.alias)}"></label>
+    <label class="field-label">模型 ID <input data-model-id required maxlength="200" placeholder="例如 gpt-4.1-mini" autocomplete="off" value="${esc(model.id)}"></label>
+    <div class="provider-model-actions"><button type="button" class="outline-link" data-test-model>测试连接</button><button type="button" class="icon-button" data-remove-model aria-label="移除此模型">×</button></div>`;
+  providerModelsEl.append(row);
+  updateModelControls();
+  if (focus) $('[data-model-alias]', row).focus();
+}
+
+function openProviderEditor(provider = null) {
+  if (!suppliers.data || suppliers.busy || settings.busy) return;
+  suppliers.editor = { original: provider, revision: suppliers.data.revision, stale: false };
+  providerForm.reset();
+  $('#provider-dialog-title').textContent = provider ? '编辑供应商' : '新增供应商';
+  $('#provider-id').readOnly = Boolean(provider);
+  $('#provider-preset-field').hidden = Boolean(provider);
+  $('#provider-id').value = provider?.id ?? '';
+  $('#provider-label').value = provider?.label ?? '';
+  $('#provider-base-url').value = provider?.base_url ?? '';
+  $('#provider-key-env').value = provider?.key_env ?? '';
+  $('#provider-protocol').value = provider?.protocol ?? 'openai_chat';
+  $('#provider-auth').value = provider?.auth ?? 'auto';
+  $('#provider-endpoint-mode').value = provider?.endpoint_mode ?? 'base';
+  providerModelsEl.replaceChildren();
+  for (const model of provider?.models.length ? provider.models : [{}]) addModelRow(model);
+  setProviderFeedback(providerFeedbackEl);
+  setProviderFeedback(probeFeedbackEl);
+  $('#provider-model-catalog').hidden = true;
+  $('#provider-model-choice').replaceChildren();
+  updateProviderHints();
+  renderProviderControls();
+  providerDialog.showModal();
+  $(provider ? '#provider-label' : '#provider-id').focus();
+}
+
+async function refreshProviderDraft() {
+  const editor = suppliers.editor;
+  if (!editor?.stale || suppliers.busy || settings.busy) return;
+  suppliers.busy = true;
+  renderSettingsControls();
+  try {
+    suppliers.data = await api('/api/settings/providers');
+    editor.revision = suppliers.data.revision;
+    editor.stale = false;
+    renderProviders();
+    setProviderFeedback(providerFeedbackEl, '已读取最新版本，填写内容已保留。再次保存将更新当前配置，请先核对。');
+  } catch (error) {
+    setProviderFeedback(providerFeedbackEl, `读取失败，填写内容已保留。${requestMessage(error)}`, 'error');
+  } finally {
+    suppliers.busy = false;
+    renderSettingsControls();
+  }
+}
+
+async function saveProvider(event) {
+  event.preventDefault();
+  const editor = suppliers.editor;
+  if (!editor || editor.stale || suppliers.busy || settings.busy) return;
+  const id = $('#provider-id').value.trim();
+  const label = $('#provider-label').value.trim();
+  const base_url = $('#provider-base-url').value.trim();
+  const protocol = $('#provider-protocol').value;
+  const auth = $('#provider-auth').value;
+  const endpoint_mode = $('#provider-endpoint-mode').value;
+  const key_env = auth === 'none' ? '' : $('#provider-key-env').value.trim();
+  const api_key = auth === 'none' || key_env ? '' : $('#provider-api-key').value.trim();
+  const models = [...providerModelsEl.children].map(row => ({
+    alias: $('[data-model-alias]', row).value.trim(), id: $('[data-model-id]', row).value.trim()
+  }));
+  const fail = message => setProviderFeedback(providerFeedbackEl, message, 'error');
+  if (!editor.original && suppliers.data.providers.some(provider => provider.id === id)) {
+    fail('该标识已存在，请改用其他标识，或从列表编辑现有供应商。');
+    return;
+  }
+  if (!label || models.some(model => !model.alias || !model.id)) {
+    fail('请填写显示名称和每个模型的别名与 ID。');
+    return;
+  }
+  if (new Set(models.map(model => model.alias)).size !== models.length) {
+    fail('同一供应商内的模型别名不能重复。');
+    return;
+  }
+  if (auth !== 'none' && !key_env && !api_key && !editor.original?.has_api_key) {
+    fail('请填写 API Key 或密钥环境变量，或选择无认证。');
+    return;
+  }
+  const provider = {
+    label, base_url, protocol, auth, endpoint_mode, models,
+    ...(key_env ? { key_env } : {}), ...(api_key ? { api_key } : {})
+  };
+  suppliers.busy = true;
+  renderSettingsControls();
+  setProviderFeedback(providerFeedbackEl, '正在保存供应商…');
+  try {
+    suppliers.data = await api('/api/settings/providers', {
+      method: 'PUT', body: JSON.stringify({ revision: editor.revision, id, provider })
+    });
+    providerDialog.close();
+    renderProviders();
+    setProviderFeedback(providersFeedbackEl, '供应商已保存。', 'success');
+    const rolesHadOtherRevision = settings.data && settings.data.revision !== editor.revision;
+    await loadSettings(true, { preserveDraft: true, expectedRevision: suppliers.data.revision, rolesHadOtherRevision });
+  } catch (error) {
+    if (error.status === 409) {
+      editor.stale = true;
+      fail('配置已在其他地方更新。请读取最新配置，再核对并保存。');
+    } else fail(`保存失败，填写内容已保留。${requestMessage(error)}`);
+  } finally {
+    suppliers.busy = false;
+    renderSettingsControls();
+  }
+}
+
+function clearProbeResults() {
+  setProviderFeedback(probeFeedbackEl);
+  $('#provider-model-catalog').hidden = true;
+  $('#provider-model-choice').replaceChildren();
+}
+
+async function runProviderProbe(action, model) {
+  const editor = suppliers.editor;
+  if (!editor || suppliers.busy || suppliers.probing || settings.busy) return;
+  const urlField = $('#provider-base-url');
+  if (!urlField.reportValidity()) return;
+  const auth = $('#provider-auth').value;
+  const key_env = auth === 'none' ? '' : $('#provider-key-env').value.trim();
+  const api_key = auth === 'none' || key_env ? '' : $('#provider-api-key').value.trim();
+  const body = {
+    revision: editor.revision, saved_id: editor.original?.id,
+    base_url: urlField.value.trim(), protocol: $('#provider-protocol').value,
+    endpoint_mode: $('#provider-endpoint-mode').value, auth,
+    key_env: key_env || undefined, api_key: api_key || undefined, model
+  };
+  if (action === 'models') clearProbeResults();
+  suppliers.probing = true;
+  renderProviderControls();
+  setProviderFeedback(probeFeedbackEl, action === 'models' ? '正在读取模型…' : `正在测试 ${model}…`);
+  try {
+    const result = await api(`/api/settings/providers/${action}`, { method: 'POST', body: JSON.stringify(body) }, 18000);
+    if (action === 'test') {
+      setProviderFeedback(probeFeedbackEl, `${result.model} 连接成功（${result.elapsed_ms} ms）。回复：${result.reply}`, 'success');
+    } else {
+      const choice = $('#provider-model-choice');
+      for (const entry of result.models) choice.add(new Option(entry.name === entry.id ? entry.id : `${entry.name} · ${entry.id}`, entry.id));
+      $('#provider-model-catalog').hidden = !result.models.length;
+      const message = result.models.length ? `已读取 ${result.models.length} 个模型${result.truncated ? '（仅显示部分）' : ''}。`
+        : '供应商未返回可用模型，可以手动添加。';
+      setProviderFeedback(probeFeedbackEl, message, result.models.length ? 'success' : '');
+    }
+  } catch (error) {
+    if (error.status === 409) editor.stale = true;
+    setProviderFeedback(probeFeedbackEl, requestMessage(error), 'error');
+  } finally {
+    suppliers.probing = false;
+    renderProviderControls();
+  }
+}
+
+function importProviderModel() {
+  const id = $('#provider-model-choice').value;
+  if (!id) return;
+  if ([...providerModelsEl.querySelectorAll('[data-model-id]')].some(input => input.value.trim() === id)) {
+    setProviderFeedback(probeFeedbackEl, '该模型已在列表中。');
+    return;
+  }
+  const blank = [...providerModelsEl.children].find(row => !$('[data-model-alias]', row).value.trim() && !$('[data-model-id]', row).value.trim());
+  const aliases = new Set([...providerModelsEl.querySelectorAll('[data-model-alias]')].map(input => input.value.trim()));
+  const base = id.slice(0, 150);
+  let alias = base;
+  for (let number = 2; aliases.has(alias); number++) alias = `${base}-${number}`;
+  if (blank) {
+    $('[data-model-alias]', blank).value = alias;
+    $('[data-model-id]', blank).value = id;
+    updateModelControls();
+  } else if (providerModelsEl.children.length < 50) addModelRow({ id, alias });
+  else { setProviderFeedback(probeFeedbackEl, '最多可配置 50 个模型。', 'error'); return; }
+  setProviderFeedback(probeFeedbackEl, `已加入 ${id}。`, 'success');
+}
+
+function bindProviders() {
+  providerAddEl.addEventListener('click', () => openProviderEditor());
+  providersReloadEl.addEventListener('click', () => void loadProviders(true));
+  providersListEl.addEventListener('click', event => {
+    const button = event.target.closest('[data-edit-provider]');
+    if (button) openProviderEditor(suppliers.data.providers[Number(button.dataset.editProvider)]);
+  });
+  providerForm.addEventListener('submit', saveProvider);
+  providerConflictEl.addEventListener('click', () => void refreshProviderDraft());
+  for (const selector of ['#provider-cancel', '#provider-cancel-bottom']) {
+    $(selector).addEventListener('click', () => providerDialog.close());
+  }
+  providerDialog.addEventListener('cancel', event => {
+    if (suppliers.busy || settings.busy || suppliers.probing) event.preventDefault();
+  });
+  providerDialog.addEventListener('close', () => {
+    $('#provider-api-key').value = '';
+    suppliers.editor = null;
+  });
+  $('#provider-preset').addEventListener('change', event => {
+    const preset = providerPresets[event.target.value];
+    if (!preset) return;
+    $('#provider-protocol').value = event.target.value;
+    $('#provider-base-url').value = preset.url;
+    $('#provider-endpoint-mode').value = 'base';
+    clearProbeResults();
+    updateProviderHints();
+  });
+  for (const selector of ['#provider-protocol', '#provider-auth', '#provider-endpoint-mode', '#provider-key-env']) {
+    $(selector).addEventListener('input', updateProviderHints);
+  }
+  $('#provider-model-read').addEventListener('click', () => void runProviderProbe('models'));
+  $('#provider-model-import').addEventListener('click', importProviderModel);
+  providerModelsEl.addEventListener('input', event => {
+    updateModelControls();
+    if (event.target.matches('[data-model-id]')) setProviderFeedback(probeFeedbackEl);
+  });
+  providerForm.addEventListener('input', event => {
+    if (event.target.matches('#provider-base-url, #provider-protocol, #provider-auth, #provider-endpoint-mode, #provider-api-key, #provider-key-env')) clearProbeResults();
+  });
+  $('#provider-model-add').addEventListener('click', () => addModelRow({}, true));
+  providerModelsEl.addEventListener('click', event => {
+    const test = event.target.closest('[data-test-model]');
+    if (test) { void runProviderProbe('test', $('[data-model-id]', test.closest('.provider-model-row')).value.trim()); return; }
+    const button = event.target.closest('[data-remove-model]');
+    if (!button || providerModelsEl.children.length < 2) return;
+    button.closest('.provider-model-row').remove();
+    updateModelControls();
+    $('#provider-model-add').focus();
+  });
+}
+
+function sameSelection(a, b) {
+  return a === b || (a?.kind === b?.kind && a?.provider === b?.provider && a?.model === b?.model);
+}
+
+function setRoleDraft(entry, selection) {
+  if (sameSelection(selection, entry.selection)) settings.draft.delete(entry.role);
+  else settings.draft.set(entry.role, selection);
+}
+
+function modelLabel(binding) {
+  return binding ? `${binding.provider} / ${binding.model}` : '未配置';
+}
+
+function catalogOptions() {
+  return settings.data.providers.flatMap(({ provider, models }) => models.map(model => ({ kind: 'catalog', provider, model })));
+}
+
+function settingRoleHtml(entry, index) {
+  const selection = settings.draft.has(entry.role) ? settings.draft.get(entry.role) : entry.selection;
+  const models = catalogOptions();
+  const options = models.map((option, i) => `<option value="catalog:${i}" ${sameSelection(selection, option) ? 'selected' : ''}>${esc(modelLabel(option))}</option>`);
+  if (selection?.kind === 'catalog' && !models.some(model => sameSelection(selection, model))) {
+    options.unshift(`<option value="existing" selected>${esc(modelLabel(selection))}（未在供应商目录中）</option>`);
+  }
+  return `<article class="setting-role" data-role-index="${index}">
+    <div class="setting-role-head">
+      <div><h2>${esc(roleLabel(entry.role))}</h2><p class="setting-role-name mono">${esc(entry.role)}</p></div>
+      <p class="setting-source">默认配置 <code>${esc(modelLabel(entry.base))}</code></p>
+    </div>
+    <div class="setting-controls">
+      <label class="field-label">模型来源<select id="settings-choice-${index}" data-setting-source>
+        <option value="base" ${selection === null ? 'selected' : ''}>使用默认配置</option>
+        ${entry.direct ? `<option value="direct" ${selection?.kind === 'direct' ? 'selected' : ''}>角色专用连接 · ${esc(entry.direct.provider)}</option>` : ''}
+        ${options.length ? `<optgroup label="目录模型">${options.join('')}</optgroup>` : ''}
+      </select></label>
+      ${entry.direct ? `<label class="field-label" data-direct-field ${selection?.kind === 'direct' ? '' : 'hidden'}>模型名称
+        <input id="settings-model-${index}" data-setting-model type="text" maxlength="160" value="${esc(selection?.kind === 'direct' ? selection.model : entry.direct.model)}" autocomplete="off" spellcheck="false">
+      </label>` : ''}
+    </div>
+  </article>`;
+}
+
+function renderSettingsControls() {
+  const invalid = [...settings.draft.values()].some(selection => selection?.kind === 'direct' && !selection.model);
+  const busy = settings.busy || suppliers.busy;
+  $('#settings-fields').disabled = busy;
+  settingsReloadEl.disabled = busy;
+  settingsSaveEl.disabled = busy || settings.stale || !settings.draft.size || invalid;
+  renderProviderControls();
+  settingsDirtyEl.textContent = invalid ? '请输入角色专用连接的模型名称。'
+    : settings.draft.size ? `${settings.draft.size} 个角色有未保存的更改` : '没有未保存的更改';
+}
+
+function renderSettings() {
+  settingsForm.hidden = !settings.data;
+  if (settings.data) {
+    settingsRolesEl.innerHTML = settings.data.roles.map(settingRoleHtml).join('') || '<p class="overview-empty">没有可配置的角色。</p>';
+  }
+  renderSettingsControls();
+}
+
+function setSettingsFeedback(message = '', kind = '') {
+  settingsFeedbackEl.className = `settings-feedback${kind ? ` is-${kind}` : ''}`;
+  settingsFeedbackEl.textContent = message;
+}
+
+function requestMessage(error) {
+  if (error.name === 'AbortError') return '请求超时，请重试。';
+  if (!error.status) return '无法从本机服务获取数据，请重试。';
+  return `请求失败（HTTP ${error.status}）。${error.serverMessage ? ` ${error.serverMessage}` : ''}`;
+}
+
+async function loadSettings(reload = false, { preserveDraft = false, expectedRevision, rolesHadOtherRevision = false } = {}) {
+  if (settings.busy || (!reload && settings.data)) return;
+  if (reload && !preserveDraft && settings.draft.size && !window.confirm('重新加载成功后将清除未保存的更改。继续吗？')) return;
+  settings.busy = true;
+  renderSettingsControls();
+  setSettingsFeedback('正在读取模型设置…');
+  try {
+    const data = await api('/api/settings/models');
+    const conflict = preserveDraft && settings.draft.size && (rolesHadOtherRevision || expectedRevision && data.revision !== expectedRevision);
+    settings.data = data;
+    if (!preserveDraft) settings.draft.clear();
+    settings.stale = Boolean(conflict);
+    if (conflict) setSettingsFeedback('角色配置也已在其他地方更新。请重新加载后再保存。', 'error');
+    else setSettingsFeedback(reload && !preserveDraft ? '已重新加载模型设置。' : '', 'success');
+    renderSettings();
+  } catch (error) {
+    const suffix = settings.stale ? ' 请重新加载后再保存。' : '';
+    setSettingsFeedback(`无法读取模型设置。${requestMessage(error)}${suffix}`, 'error');
+  } finally {
+    settings.busy = false;
+    renderSettingsControls();
+  }
+}
+
+async function saveSettings(event) {
+  event.preventDefault();
+  if (settingsSaveEl.disabled || !settings.data) return;
+  settings.busy = true;
+  renderSettingsControls();
+  setSettingsFeedback('正在保存模型设置…');
+  try {
+    const revision = settings.data.revision;
+    settings.data = await api('/api/settings/models', {
+      method: 'PUT',
+      body: JSON.stringify({ revision, roles: Object.fromEntries(settings.draft) })
+    });
+    if (suppliers.data?.revision === revision) suppliers.data.revision = settings.data.revision;
+    settings.draft.clear();
+    renderSettings();
+    setSettingsFeedback('模型设置已保存。', 'success');
+  } catch (error) {
+    if (error.status === 409) {
+      settings.stale = true;
+      setSettingsFeedback('模型设置已在其他地方更新。草稿已保留，请点击“重新加载”后再保存。', 'error');
+    } else {
+      setSettingsFeedback(`保存失败，草稿已保留。${requestMessage(error)}`, 'error');
+    }
+  } finally {
+    settings.busy = false;
+    renderSettingsControls();
+  }
+}
+
+function updateSettingsDraft(event) {
+  if (settings.busy) return;
+  const row = event.target.closest('[data-role-index]');
+  if (!row) return;
+  const entry = settings.data.roles[Number(row.dataset.roleIndex)];
+  const source = $('[data-setting-source]', row).value;
+  const field = $('[data-direct-field]', row);
+  if (field) field.hidden = source !== 'direct';
+  if (source === 'base') setRoleDraft(entry, null);
+  else if (source === 'direct') setRoleDraft(entry, { kind: 'direct', model: $('[data-setting-model]', row).value.trim() });
+  else if (source === 'existing') setRoleDraft(entry, entry.selection);
+  else {
+    const model = catalogOptions()[Number(source.slice('catalog:'.length))];
+    if (model) setRoleDraft(entry, model);
+  }
+  renderSettingsControls();
+}
+
+function taskHref(id) { return `#/task/${encodeURIComponent(id)}`; }
+
+function renderHealth() {
+  const data = state.health;
+  const error = state.healthError;
+  const kind = error || data?.ok === false ? 'error' : data ? 'ok' : 'pending';
+  const message = error ? '本机监控连接异常' : data?.ok === false ? '本机监控异常' : data ? '本机监控已连接' : '正在连接本机监控…';
+  healthServiceEl.className = `health-service is-${kind}`;
+  healthServiceEl.innerHTML = `<span class="health-dot"></span><strong>${message}</strong>${data?.now ? `<small>${error ? '上次检查' : '检查时间'} ${esc(formatFull(data.now))}</small>` : ''}`;
+  healthCountsEl.innerHTML = FILTERS.slice(1).map(({ key, label }) => `
+    <a class="health-card is-${key}" href="#/tasks?status=${key}">
+      <span>${label}</span><strong>${esc(data?.counts?.[key] ?? '—')}</strong><small>查看任务 <span aria-hidden="true">→</span></small>
+    </a>`).join('');
+  const exceptions = data?.exceptions;
+  if (!exceptions?.length) {
+    const message = error ? requestMessage(error) : data ? '最近没有阻塞或失败的任务。' : '正在读取最近异常…';
+    healthExceptionsEl.innerHTML = `<p class="overview-empty">${esc(message)}</p>`;
+    return;
+  }
+  healthExceptionsEl.innerHTML = `<ul class="exception-list">${exceptions.map(task => `
+    <li><a class="exception-row" href="${taskHref(task.id)}">
+      ${pill(task.status)}
+      <span class="exception-copy"><strong>${esc(task.title || task.short_id || task.id)}</strong>${task.blocker?.message ? `<span>${esc(task.blocker.message)}</span>` : ''}</span>
+      <span class="exception-time" title="${esc(formatFull(task.updated))}">${esc(relative(task.updated))}</span>
+      <span class="exception-arrow" aria-hidden="true">→</span>
+    </a></li>`).join('')}</ul>`;
+}
+
+function parseHashRoute() {
+  const [path, query] = location.hash.slice(1).split('?');
+  const match = /^\/task\/([^/]+)$/.exec(path);
+  if (match) {
+    try { return { page: 'tasks', id: decodeURIComponent(match[1]) }; }
+    catch { return { page: 'tasks', id: null, filter: 'all' }; }
+  }
+  if (path === '/tasks') {
+    const filter = new URLSearchParams(query).get('status');
+    return { page: 'tasks', id: null, filter: FILTERS.some(item => item.key === filter) ? filter : 'all' };
+  }
+  return { page: path === '/settings' ? 'settings' : 'health' };
+}
+
+function applyHash() {
+  const next = parseHashRoute();
+  state.route = next.page;
+  healthView.hidden = next.page !== 'health';
+  tasksView.hidden = next.page !== 'tasks';
+  settingsView.hidden = next.page !== 'settings';
+  $('#monitor-actions').hidden = next.page === 'settings';
+  document.querySelectorAll('[data-page]').forEach(link => {
+    if (link.dataset.page === next.page) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
+  });
+  document.title = `${next.page === 'health' ? '运行健康' : next.page === 'settings' ? '模型设置' : '任务'} · AI Orchestrator`;
+  if (next.page === 'tasks') {
+    if (next.filter) {
+      state.filter = next.filter;
+      state.q = '';
+      searchEl.value = '';
+    }
+    if (next.id !== state.selectedId) {
+      state.selectedId = next.id;
+      state.detail = state.detailError = null;
+      state.expandedFor = null;
+      detailRequest = null;
+    }
+    renderFilters();
+    renderList();
+    renderDetail(true);
+  }
+  void refresh(true);
+}
+
 function setDefaultExpanded(detail) {
   state.expandedFor = detail.task.id;
   state.expanded = new Set();
@@ -487,19 +1057,22 @@ function setDefaultExpanded(detail) {
   if (node) state.expanded.add(node.step_id);
 }
 
-async function api(path) {
+async function api(path, options = {}, timeoutMs = 8000) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 8000);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await fetch(path, { signal: controller.signal, headers: { accept: 'application/json' } });
+    const response = await fetch(path, {
+      ...options,
+      signal: controller.signal,
+      headers: { accept: 'application/json', ...(options.body ? { 'content-type': 'application/json' } : {}), ...(options.headers ?? {}) }
+    });
     if (!response.ok) {
-      let message = `请求失败（HTTP ${response.status}）`;
+      const error = new Error(`请求失败（HTTP ${response.status}）`);
+      error.status = response.status;
       try {
         const body = await response.json();
-        if (body?.error?.message) message = body.error.message;
+        if (typeof body?.error?.message === 'string') error.serverMessage = body.error.message;
       } catch { /* keep the status message. */ }
-      const error = new Error(message);
-      error.status = response.status;
       throw error;
     }
     return await response.json();
@@ -508,107 +1081,112 @@ async function api(path) {
   }
 }
 
+let detailRequest;
+let listRequest;
+let healthRequest;
+
 async function loadDetail(id) {
+  if (!id || detailRequest?.id === id) return;
+  const request = { id };
+  detailRequest = request;
   try {
     const detail = await api(`/api/tasks/${encodeURIComponent(id)}`);
-    if (state.selectedId !== id) return;
-    state.detail = detail;
+    if (detailRequest !== request) return;
+    // Ignore generated_at so unchanged polls preserve focus and native disclosures.
+    const { generated_at, ...content } = detail;
+    const unchanged = !state.detailError && state.detail && JSON.stringify(state.detail) === JSON.stringify(content);
+    state.detail = content;
     state.detailError = null;
     if (state.expandedFor !== id) setDefaultExpanded(detail);
-    renderDetail();
+    if (!unchanged && state.route === 'tasks') renderDetail();
   } catch (error) {
-    if (state.selectedId !== id) return;
-    state.detail = null;
+    if (detailRequest !== request) return;
+    if (error.status === 404) state.detail = null;
     state.detailError = error;
-    renderDetail();
+    if (state.route === 'tasks') renderDetail();
+  } finally {
+    if (detailRequest === request) detailRequest = null;
+  }
+}
+
+async function loadTasks() {
+  const params = new URLSearchParams({ status: state.filter, q: state.q, limit: '100' });
+  const key = params.toString();
+  if (listRequest?.key === key) return;
+  const request = { key };
+  listRequest = request;
+  try {
+    const data = await api(`/api/tasks?${params}`);
+    if (listRequest !== request) return;
+    state.tasks = data.tasks;
+    state.counts = data.counts;
+    state.lastTasksSync = Date.now();
+    state.taskError = null;
+  } catch (error) {
+    if (listRequest === request) state.taskError = error;
+  } finally {
+    if (listRequest === request) {
+      listRequest = null;
+      state.loading = false;
+      if (state.route === 'tasks') { renderFilters(); renderList(); }
+      updateSync();
+    }
+  }
+}
+
+async function loadHealth() {
+  if (healthRequest) return;
+  healthRequest = true;
+  try {
+    state.health = await api('/api/health');
+    state.healthError = null;
+    state.lastHealthSync = Date.now();
+  } catch (error) {
+    state.healthError = error;
+  } finally {
+    healthRequest = false;
+    renderHealth();
+    updateSync();
   }
 }
 
 async function refresh(force = false) {
   state.now = Date.now();
-  if (!state.auto && !force) { updateSync(); return; }
-  if (state.busy) return;
-  state.busy = true;
-  try {
-    const params = new URLSearchParams({ status: state.filter, q: state.q, limit: '100' });
-    const data = await api(`/api/tasks?${params}`);
-    state.tasks = data.tasks ?? [];
-    state.counts = data.counts ?? {};
-    state.total = data.total ?? 0;
-    state.lastSync = Date.now();
-    state.error = null;
-    state.loading = false;
-    renderFilters();
-    renderList();
-    if (state.selectedId) {
-      try {
-        const detail = await api(`/api/tasks/${encodeURIComponent(state.selectedId)}`);
-        if (state.selectedId === detail.task.id) {
-          state.detail = detail;
-          state.detailError = null;
-          if (state.expandedFor !== detail.task.id) setDefaultExpanded(detail);
-          renderDetail();
-        }
-      } catch (error) {
-        if (error.status === 404) {
-          state.selectedId = null;
-          state.detail = null;
-          state.expandedFor = null;
-          history.replaceState(null, '', location.pathname + location.search);
-          renderList();
-          renderDetail(true);
-        } else {
-          state.detailError = error;
-          renderDetail();
-        }
-      }
-    } else {
-      renderDetail();
-    }
-  } catch (error) {
-    state.error = error;
-    state.loading = false;
-    renderList();
-  } finally {
-    state.busy = false;
-    updateSync();
+  updateSync();
+  if (state.route === 'settings') {
+    if (force) await Promise.all([loadSettings(), loadProviders()]);
+    return;
   }
+  if ((!state.auto || document.hidden) && !force) return;
+  if (state.route === 'health') await loadHealth();
+  else await Promise.all([loadTasks(), loadDetail(state.selectedId)]);
 }
 
 function updateSync() {
   state.now = Date.now();
-  if (state.error) {
-    syncEl.className = 'sync is-error';
-    syncTextEl.textContent = '连接失败 · 重试中';
-    return;
+  const health = state.route === 'health';
+  const error = health ? state.healthError || state.health?.ok === false : state.taskError;
+  const lastSync = health ? state.lastHealthSync : state.lastTasksSync;
+  let status = 'pending';
+  let message = '连接中…';
+  if (error) {
+    status = 'error';
+    message = '连接异常';
+  } else if (!state.auto) {
+    status = 'paused';
+    message = lastSync ? `已暂停 · ${relative(lastSync)}` : '自动刷新已暂停';
+  } else if (lastSync) {
+    status = 'live';
+    message = `已同步 · ${relative(lastSync)}`;
   }
-  if (!state.auto) {
-    syncEl.className = 'sync is-paused';
-    syncTextEl.textContent = state.lastSync ? `已暂停 · ${relative(state.lastSync)}` : '自动刷新已暂停';
-    return;
-  }
-  syncEl.className = 'sync is-live';
-  syncTextEl.textContent = state.lastSync ? `已同步 · ${relative(state.lastSync)}` : '连接中…';
+  syncEl.className = `sync is-${status}`;
+  syncTextEl.textContent = message;
 }
 
-function applyHash() {
-  const match = /^#\/task\/([^/]+)$/.exec(location.hash);
-  const id = match ? decodeURIComponent(match[1]) : null;
-  if (id === state.selectedId) return;
-  state.selectedId = id;
-  state.detail = null;
-  state.detailError = null;
-  state.expanded = new Set();
-  state.expandedFor = null;
-  renderList();
-  renderDetail(true);
-  if (id) void loadDetail(id);
-  else { document.title = 'AI Orchestrator · 任务监控'; renderDetail(true); }
-}
-
-function selectTask(id) {
-  if (state.selectedId === id) return;
-  location.hash = `#/task/${encodeURIComponent(id)}`;
+function applyTheme(theme) {
+  const value = theme === 'light' ? 'light' : 'dark';
+  document.documentElement.dataset.theme = value;
+  themeEl.value = value;
 }
 
 function bind() {
@@ -617,19 +1195,16 @@ function bind() {
     if (!button) return;
     state.filter = button.dataset.filter;
     renderFilters();
-    void refresh(true);
+    void loadTasks();
   });
   let searchTimer;
   searchEl.addEventListener('input', () => {
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => {
+      if (state.route !== 'tasks') return;
       state.q = searchEl.value.trim();
-      void refresh(true);
+      void loadTasks();
     }, 250);
-  });
-  listEl.addEventListener('click', event => {
-    const task = event.target.closest('[data-task]');
-    if (task) selectTask(task.dataset.task);
   });
   autoEl.checked = state.auto;
   autoEl.addEventListener('change', () => {
@@ -639,15 +1214,28 @@ function bind() {
     if (state.auto) void refresh(true);
   });
   refreshEl.addEventListener('click', () => void refresh(true));
+  bindProviders();
+  settingsForm.addEventListener('submit', saveSettings);
+  settingsReloadEl.addEventListener('click', () => void Promise.all([loadSettings(true), loadProviders(true)]));
+  settingsRolesEl.addEventListener('change', event => {
+    if (event.target.matches('[data-setting-source]')) updateSettingsDraft(event);
+  });
+  settingsRolesEl.addEventListener('input', event => {
+    if (event.target.matches('[data-setting-model]')) updateSettingsDraft(event);
+  });
+  themeEl.addEventListener('change', () => {
+    applyTheme(themeEl.value);
+    localStorage.setItem('orchestrator-monitor-theme', themeEl.value);
+  });
   window.addEventListener('hashchange', applyHash);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) void refresh(); });
 }
 
 function start() {
+  applyTheme(localStorage.getItem('orchestrator-monitor-theme'));
   bind();
-  renderFilters();
+  renderHealth();
   applyHash();
-  void refresh(true);
   setInterval(() => void refresh(), 3000);
   setInterval(updateSync, 1000);
 }

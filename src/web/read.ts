@@ -344,10 +344,12 @@ export function listTasks(db: DatabaseSync, options: { status?: string; q?: stri
       counts[task.status] = (counts[task.status] ?? 0) + 1;
       if (['queued', 'running', 'open'].includes(task.status)) counts.active++;
     }
-    const status = options.status && (['all', 'active', ...statuses].includes(options.status)) ? options.status : 'all';
+    const status = options.status && (['all', 'active', 'exceptions', ...statuses].includes(options.status)) ? options.status : 'all';
     const query = (options.q ?? '').trim().toLowerCase();
     const tasks = all
-      .filter(task => status === 'all' || (status === 'active' ? ['queued', 'running', 'open'].includes(task.status) : task.status === status))
+      .filter(task => status === 'all'
+        || (status === 'active' ? ['queued', 'running', 'open'].includes(task.status)
+          : status === 'exceptions' ? ['blocked', 'failed'].includes(task.status) : task.status === status))
       .filter(task => !query || task.title.toLowerCase().includes(query) || task.goal.toLowerCase().includes(query) || task.id.toLowerCase().includes(query))
       .sort((a, b) => (b.updated ?? 0) - (a.updated ?? 0))
       .slice(0, Math.min(Math.max(options.limit ?? 100, 1), 500));

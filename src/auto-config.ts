@@ -36,7 +36,7 @@ export function checkRole(dir: string, name: Role, pinned?: Binding, requireKey 
     const profile = resolveProfile(dir, { role: name }, pinned);
     guard([profile.binding, profile.model, profile.base_url], 'role', profile.secrets);
     validateEndpoint(profile.base_url);
-    if (requireKey && !profile.apiKey)
+    if (requireKey && profile.auth !== 'none' && !profile.apiKey)
       return { issue: { path, field: `roles.${name}.api_key`, role: name, message: 'Fill in the API key in local config.json.' } };
     return { binding: profile.binding };
   } catch (err) {
