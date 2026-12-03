@@ -1,3 +1,4 @@
+import { isAbsolute } from 'node:path';
 import { z } from 'zod';
 
 const text = z.string().trim().min(1).max(16000);
@@ -30,6 +31,10 @@ export const delegate = z.strictObject({
   retry_of_call_id: z.uuid().optional(), user_authorization: text.optional()
 });
 export const resume = z.strictObject({ task_id: z.uuid() });
+export const continuation = resume.extend({ action: z.enum(['inspect', 'resume', 'take_over_local']).default('inspect') });
+export const find = z.strictObject({ worktree: text.refine(isAbsolute, 'Use an absolute worktree path.'),
+  query: z.string().trim().min(1).max(160).optional(), limit: z.int().min(1).max(50).default(10) });
+export type Continuation = z.infer<typeof continuation>;
 export const submit = z.strictObject({
   title: text, goal: text, worktree: text, constraints: list, acceptance_criteria: list,
   mode: z.enum(['read_only', 'workspace_write']).default('read_only'), idempotency_key: key

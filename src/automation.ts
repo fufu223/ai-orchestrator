@@ -82,9 +82,9 @@ export function submitTask(db: DatabaseSync, dir: string, input: Submit) {
   });
 }
 
-export function resolveTask(db: DatabaseSync, input: Resolution) {
+export function resolveTask(db: DatabaseSync, input: Resolution, inTransaction = false) {
   const { task_id: task } = input;
-  return transaction(db, () => {
+  const resolve = () => {
     const state = getState(db, task);
     if (!state) throw new Fault('not_found', 'Automatic task not found.');
     const blocker = state.blocker ? JSON.parse(state.blocker) as Blocker : null;
@@ -107,7 +107,8 @@ export function resolveTask(db: DatabaseSync, input: Resolution) {
     }
     db.prepare("UPDATE automation SET status='queued',blocker=NULL WHERE task_id=?").run(task);
     return result();
-  });
+  };
+  return inTransaction ? resolve() : transaction(db, resolve);
 }
 
 function unknownCall(db: DatabaseSync, task: string, call: { call_id: unknown; attempt_no: unknown }) {

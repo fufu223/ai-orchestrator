@@ -143,7 +143,7 @@ test('project workflow pins each route, recovers failed tests and hands off thro
 test('lost write acknowledgements: same IDs after restart, conflict on changed input, facts and drift retained', async t => {
   const f = await fixture(t);
   const a = await f.connect();
-  assert.deepEqual((await a.client.listTools()).tools.map(x => x.name).sort(), ['create_task','delegate_model','record_progress','resolve_task','resume_task','start_workflow','submit_task']);
+  assert.deepEqual((await a.client.listTools()).tools.map(x => x.name).sort(), ['continue_task','create_task','delegate_model','find_tasks','record_progress','resolve_task','resume_task','start_workflow','submit_task']);
   const create = { ...f.create('local'), idempotency_key: 'stable' };
   const first = await a.call('create_task', create);
   const event = await a.call('record_progress', { ...first, ...note });

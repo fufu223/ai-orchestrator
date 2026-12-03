@@ -182,6 +182,35 @@ test('a write task runs in a detached checkout and repairs one failed container 
     assert.match(final.changes, /menu.txt/);
   });
 
+test('failed patch is recoverable on the same task without repeating development', async t => {
+  const f = await fixture(t);
+  f.configure(); f.bind(['analysis', 'development', 'testing']);
+  f.responses.push('An explanation instead of a patch.');
+  const task = submitTask(f.db, f.home, { ...f.input, mode: 'workspace_write' });
+  await f.run({ development: 0.9 });
+  const call = await f.connect();
+  const ref = { task_id: task.task_id };
+  const failed = await call('continue_task', ref);
+  assert.equal(failed.status, 'failed');
+  assert.equal(failed.blocker.code, 'invalid_patch');
+  const hold = await call('continue_task', { ...ref, action: 'take_over_local' });
+  const history = await call('resume_task', ref);
+  const step = history.steps.find(s => s.phase === 'apply_patch');
+  writeFileSync(join(hold.checkout, 'menu.txt'), 'menu ready\n');
+  const evidence = readFileSync(join(hold.checkout, 'menu.txt'), 'utf8').trim();
+  const record = { ...ref, step_id: step.id, action: 'complete_local', category: 'verified',
+    idempotency_key: 'manual-repair', summary: 'Applied menu edit in task checkout', evidence: [evidence] };
+  await call('record_progress', record);
+  await call('record_progress', record);
+  await f.run();
+  const after = await call('resume_task', ref);
+  assert.equal(after.automatic.call_counts.development, 1);
+  assert.equal(after.steps.filter(s => s.phase === 'apply_patch').length, 1);
+  assert.equal(after.steps.find(s => s.phase === 'apply_patch').status, 'done');
+  assert.equal(after.events.filter(e => e.summary === record.summary).length, 1);
+  assert.equal(f.db.prepare('SELECT count(*) n FROM tasks').get().n, 1);
+});
+
 test('competing worker leaves an in-flight task alone and missing Go key produces zero requests', async t => {
   const f = await fixture(t);
   f.configure({ ...router, key_env: 'FIXTURE_UNSET_KEY' }); f.bind(['analysis']);

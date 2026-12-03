@@ -7,7 +7,9 @@ import { openStore } from './database.js';
 import { delegateModel } from './delegation.js';
 import { Fault, guard } from './protection.js';
 import { configHome, configuredSecrets, listCatalog } from './catalog.js';
-import { createTask, recordProgress, resumeTask } from './tasks.js';
+import { createTask, resumeTask } from './tasks.js';
+import { continueTask, recordContinuationProgress } from './continuation.js';
+import { findTasks } from './discovery.js';
 import { startWorkflow } from './workflow.js';
 import { automationView, resolveTask, submitTask } from './automation.js';
 import { startWebServer, type WebServer } from './web/server.js';
@@ -15,6 +17,8 @@ import { startWebServer, type WebServer } from './web/server.js';
 const dir = configHome();
 const tools = [
   ['submit_task', 'Use for natural-language requests to implement a feature, fix a bug, investigate a project issue, add tests, or produce project documentation. Submit the user’s goal, constraints, and acceptance criteria once. The orchestrator chooses the roles and its worker executes the task. Use read_only for investigation and workspace_write only when the user requests changes. Report the task ID and actual status, including any missing configuration.', schema.submit],
+  ['find_tasks', 'Find existing tasks by absolute worktree and optional literal substring. Use the existing task ID to continue.', schema.find],
+  ['continue_task', 'Inspect the next action for an existing task ID. Use resume only when explicitly requested after fixing a blocker. Use take_over_local to handle a failed patch in its checkout. Unknown calls require separate, call-specific human authorization.', schema.continuation],
   ['resolve_task', 'Resume after resolving missing configuration or authorize a single retry for the exact unknown call. For retry obtain explicit human consent for RETRY <call_id>. Never invent consent.', schema.resolve],
   ['start_workflow', 'Split a project task into selected role stages in execution order. Pins provider/model assignments from local config.json plus optional per-task overrides. Resume for the current step and hand off relevant facts from prior results. Record actual test execution for run_tests.', schema.workflow],
   ['create_task', 'Create a local task and first step atomically. Reuse the same key if the response is lost.', schema.create],
@@ -46,12 +50,14 @@ async function main() {
         if (automationView(db, task)) throw new Fault('automation_managed', 'Use resume_task or resolve_task for automatic tasks.');
       }
       switch (params.name) {
+        case 'continue_task': result = continueTask(db, parse(schema.continuation)); break;
+        case 'find_tasks': result = findTasks(db, parse(schema.find)); break;
         case 'submit_task': result = submitTask(db, dir, parse(schema.submit)); break;
         case 'resolve_task': result = resolveTask(db, parse(schema.resolve)); break;
         case 'start_workflow': result = startWorkflow(db, dir, parse(schema.workflow)); break;
         case 'create_task': result = createTask(db, parse(schema.create)); break;
         case 'record_progress': {
-          const input = parse(schema.progress); manual(input.task_id); result = recordProgress(db, input); break;
+          result = recordContinuationProgress(db, parse(schema.progress)); break;
         }
         case 'delegate_model': {
           const input = parse(schema.delegate); manual(input.task_id); result = await delegateModel(db, dir, input); break;

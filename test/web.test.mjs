@@ -291,7 +291,7 @@ test('embedded monitor keeps MCP STDIO working and only reports on stderr', asyn
   const mcp = await f.startMCP({ AI_ORCHESTRATOR_WEB: '1', AI_ORCHESTRATOR_WEB_PORT: String(port) });
   const tools = await mcp.client.listTools();
   assert.deepEqual(tools.tools.map(tool => tool.name).sort(),
-    ['create_task', 'delegate_model', 'record_progress', 'resolve_task', 'resume_task', 'start_workflow', 'submit_task']);
+    ['continue_task', 'create_task', 'delegate_model', 'find_tasks', 'record_progress', 'resolve_task', 'resume_task', 'start_workflow', 'submit_task']);
   const created = await mcp.client.callTool({ name: 'create_task', arguments: {
     title: 'STDIO fixture task', goal: 'Check the same process serves MCP and the monitor.', worktree: f.tree,
     first_step: { kind: 'local', description: 'Read the monitor' }
