@@ -731,6 +731,18 @@ button:disabled { cursor: default; opacity: .55; }
 .dashboard-copy { color: var(--dashboard-muted); font-size: 16px; }
 .dashboard-link:hover, .dashboard-copy:hover { text-decoration: underline; }
 #tasks-view .dashboard-hero-title .pill { height: 35px; font-size: 15px; }
+.dashboard-action { display: inline-flex; align-items: center; min-height: 34px; padding: 0 13px; border: 1px solid var(--dashboard-blue-fill); border-radius: 9px; color: var(--dashboard-text); background: var(--dashboard-selected); cursor: pointer; font-size: 13px; font-weight: 600; }
+.dashboard-action:hover { background: color-mix(in srgb, var(--dashboard-blue-fill) 55%, var(--dashboard-selected)); }
+.dashboard-action:disabled { opacity: .55; cursor: wait; }
+.dashboard-task-links { display: flex; flex-wrap: wrap; gap: 7px 15px; padding: 10px 19px; border-bottom: 1px solid var(--dashboard-divider); }
+.dashboard-task-links a { color: var(--dashboard-blue); text-decoration: none; font-size: 13px; }
+.dashboard-task-links a:hover { text-decoration: underline; }
+.dashboard-retry-time, .dashboard-action-feedback { margin: -11px 3px 0; color: var(--dashboard-muted); font-size: 13px; }
+.dashboard-action-feedback:not([hidden]) { padding: 9px 12px; border: 1px solid var(--dashboard-border); border-radius: 8px; }
+.dashboard-report { padding-bottom: 16px; }
+.dashboard-report .block { max-height: 500px; margin: 0 16px; overflow: auto; white-space: pre-wrap; }
+.task-child-count { color: var(--dashboard-blue); font-size: 12px; }
+.dashboard-metric-phase-terminal .dashboard-phase-icon { border-color: var(--dashboard-green); transform: none; }
 .dashboard-hero-metrics { display: grid; min-height: 111px; grid-template-columns: 1.62fr 1fr 1.07fr .74fr; padding: 14px 22px 13px; }
 .dashboard-metric { min-width: 0; padding: 0 22px; color: var(--dashboard-muted); font-size: 13px; }
 .dashboard-metric:first-child { padding-left: 0; }

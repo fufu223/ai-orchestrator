@@ -7,6 +7,7 @@ import { callView, effectiveStatus } from './tasks.js';
 import { Fault, fingerprint, guard } from './protection.js';
 import { advanceWorkflow } from './workflow.js';
 import type { Binding } from './contract.js';
+import { isSafeTransient, retryDiagnostic } from './retry.js';
 
 function providerHint(err: unknown) {
   if (!(err instanceof Error)) return undefined;
@@ -21,10 +22,11 @@ function providerHint(err: unknown) {
   return undefined;
 }
 
-export async function delegateModel(db: DatabaseSync, dir: string, input: Delegate) {
+export async function delegateModel(db: DatabaseSync, dir: string, input: Delegate, options: { safeRetry?: string; analysisRound?: boolean; afterCall?: string } = {}) {
   guard(input);
-  const { task_id, step_id, retry_of_call_id: parent, user_authorization: authorization, ...fields } = input;
-  if ((parent && authorization !== `RETRY ${parent}`) || (!parent && authorization))
+  const { task_id, step_id, retry_of_call_id: authorizedParent, user_authorization: authorization, ...fields } = input;
+  const parent = authorizedParent ?? options.safeRetry;
+  if ((authorizedParent && authorization !== `RETRY ${authorizedParent}`) || (!authorizedParent && authorization))
     throw new Fault('authorization_required', 'Obtain explicit user authorization for this call ID: RETRY <call_id>.');
   const step = db.prepare(`SELECT t.snapshot,s.kind,s.phase,s.assignment FROM steps s JOIN tasks t ON t.id=s.task_id
     WHERE s.id=? AND s.task_id=?`).get(step_id, task_id);
@@ -43,8 +45,9 @@ export async function delegateModel(db: DatabaseSync, dir: string, input: Delega
     let attempt = 1;
     if (parent) {
       const original = byId(parent);
-      if (!original || original.input_hash !== hash || effectiveStatus(original) !== 'unknown')
-        throw new Fault('invalid_retry', 'Retry requires the original unknown call, same task, step, profile and outbound content.');
+      if (!original || original.task_id !== task_id || original.step_id !== step_id || original.input_hash !== hash || effectiveStatus(original) !== 'unknown'
+          || (options.safeRetry && !isSafeTransient(JSON.parse(String(original.diagnostic ?? 'null')))))
+        throw new Fault('invalid_retry', 'Retry requires the original call, same task, step, profile and outbound content.');
       const child = db.prepare('SELECT * FROM calls WHERE retry_of_call_id=?').get(parent);
       if (child) return { cached: callView(child) };
       db.prepare("UPDATE calls SET status='unknown' WHERE id=?").run(parent);
@@ -52,18 +55,23 @@ export async function delegateModel(db: DatabaseSync, dir: string, input: Delega
     } else {
       const latest = db.prepare('SELECT * FROM calls WHERE step_id=? ORDER BY attempt_no DESC LIMIT 1').get(step_id);
       if (latest) {
-        if (latest.input_hash !== hash) throw new Fault('step_conflict', 'This model step already has a different request.');
-        return { cached: callView(latest) };
+        if (options.analysisRound && options.afterCall === latest.id && latest.status === 'done') {
+          attempt = Number(latest.attempt_no) + 1;
+        } else {
+          if (latest.input_hash !== hash) throw new Fault('step_conflict', 'This model step already has a different request.');
+          return { cached: callView(latest) };
+        }
+      } else {
+        const claimed = db.prepare("UPDATE steps SET status='claimed' WHERE id=? AND task_id=? AND status='pending'").run(step_id, task_id);
+        if (!claimed.changes) throw new Fault('step_conflict', 'Step is no longer pending.');
       }
-      const claimed = db.prepare("UPDATE steps SET status='claimed' WHERE id=? AND task_id=? AND status='pending'").run(step_id, task_id);
-      if (!claimed.changes) throw new Fault('step_conflict', 'Step is no longer pending.');
     }
     const client = p.client();
     const id = randomUUID();
     db.prepare(`INSERT INTO calls(id,task_id,step_id,input_hash,role,endpoint,model,summary,original_input,status,owner,attempt_no,retry_of_call_id,started)
       VALUES(?,?,?,?,?,?,?,?,?,'running',?,?,?,?)`).run(id, task_id, step_id, hash, fields.role, p.alias, p.model, fields.goal,
         JSON.stringify({ task_id, step_id, ...fields, ...p.selectors }), process.pid, attempt, parent ?? null, Date.now());
-    if (parent) db.prepare(`INSERT INTO events(id,task_id,step_id,input_hash,category,summary,evidence,result)
+    if (authorizedParent) db.prepare(`INSERT INTO events(id,task_id,step_id,input_hash,category,summary,evidence,result)
       VALUES(?,?,?,?,'retry_authorized',?,'[]',?)`).run(randomUUID(), task_id, step_id, hash, authorization!, JSON.stringify({ parent, call_id: id }));
     return { id, client };
   });
@@ -89,14 +97,17 @@ export async function delegateModel(db: DatabaseSync, dir: string, input: Delega
     const diagnostic = err instanceof Fault ? { code: err.code, field: err.field, rule: err.rule, message: err.message }
       : { code: 'upstream_error', ...(typeof status === 'number' && Number.isInteger(status) ? { http_status: status } : {}),
         hint: providerHint(err), message: 'No usable response. Verify endpoint, credentials and provider status.' };
+    const safe = retryDiagnostic(err);
     db.prepare("UPDATE calls SET status='unknown',elapsed_ms=?,diagnostic=? WHERE id=? AND status='running'")
-      .run(Date.now() - started, JSON.stringify(diagnostic), claim.id);
+      .run(Date.now() - started, JSON.stringify({ ...diagnostic, ...safe }), claim.id);
     return callView(byId(claim.id)!);
   }
   return transaction(db, () => {
     db.prepare("UPDATE calls SET status='done',result=?,usage=?,elapsed_ms=? WHERE id=?").run(result, usage, Date.now() - started, claim.id);
-    db.prepare("UPDATE steps SET status='done' WHERE id=?").run(step_id);
-    if (binding) advanceWorkflow(db, task_id);
+    if (!options.analysisRound) {
+      db.prepare("UPDATE steps SET status='done' WHERE id=?").run(step_id);
+      if (binding) advanceWorkflow(db, task_id);
+    }
     return callView(byId(claim.id)!);
   });
 }

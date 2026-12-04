@@ -14,8 +14,8 @@ export function openStore(dir: string) {
   db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL');
   transaction(db, () => {
     const version = Number(db.prepare('PRAGMA user_version').get()!.user_version);
-    if (version === 5) return;
-    if (version > 5 || version < 0) throw new Error('Unsupported database version');
+    if (version === 6) return;
+    if (version > 6 || version < 0) throw new Error('Unsupported database version');
     if (version === 0) db.exec(`
       CREATE TABLE tasks (
         id TEXT PRIMARY KEY, title TEXT NOT NULL, goal TEXT NOT NULL, snapshot TEXT NOT NULL,
@@ -65,6 +65,24 @@ export function openStore(dir: string) {
         (SELECT MIN(CAST(strftime('%s',created) AS INTEGER)*1000) FROM events WHERE events.task_id=tasks.id)
       ) WHERE created IS NULL;
       PRAGMA user_version=5;
+    `);
+    if (version < 6) db.exec(`
+      ALTER TABLE tasks ADD COLUMN parent_task_id TEXT REFERENCES tasks(id);
+      ALTER TABLE tasks ADD COLUMN root_task_id TEXT;
+      ALTER TABLE tasks ADD COLUMN parent_step_id TEXT;
+      ALTER TABLE tasks ADD COLUMN relation TEXT NOT NULL DEFAULT 'root';
+      ALTER TABLE tasks ADD COLUMN orchestration_id TEXT;
+      ALTER TABLE tasks ADD COLUMN result TEXT;
+      ALTER TABLE automation ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE automation ADD COLUMN max_retries INTEGER NOT NULL DEFAULT 3;
+      ALTER TABLE automation ADD COLUMN next_retry_at INTEGER;
+      ALTER TABLE automation ADD COLUMN retry_policy TEXT;
+      UPDATE tasks SET root_task_id=id WHERE root_task_id IS NULL;
+      UPDATE tasks SET orchestration_id=id WHERE orchestration_id IS NULL;
+      CREATE INDEX IF NOT EXISTS tasks_parent ON tasks(parent_task_id);
+      CREATE INDEX IF NOT EXISTS tasks_root ON tasks(root_task_id);
+      CREATE INDEX IF NOT EXISTS automation_retry_queue ON automation(status,next_retry_at);
+      PRAGMA user_version=6;
     `);
   });
   return db;

@@ -19,6 +19,7 @@ const endpoint = 'https://opencode.ai/inference/go/systemone/v1/systemone';
 const names = ['analysis', 'development', 'testing', 'documentation', 'review'];
 const auth = 'sample-je-v-credential';
 const roleAuth = 'sample-role-credential';
+const analysisReport = conclusion => JSON.stringify({ outcome: 'analysis_complete', conclusion, evidence_refs: [], hypotheses: [], open_questions: [] });
 
 async function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), 'orchestrator-auto-'));
@@ -45,7 +46,7 @@ async function fixture(t) {
     }
     chat.push(JSON.parse(body));
     chatAuth.push(req.headers.authorization);
-    const response = responses.length ? responses.shift() : 'The configured menu endpoint is unreachable.';
+    const response = responses.length ? responses.shift() : chat.at(-1).model === 'analysis' ? JSON.stringify({ outcome: 'analysis_complete', conclusion: 'The configured menu endpoint is unreachable.', evidence_refs: [], hypotheses: [], open_questions: [] }) : 'The configured menu endpoint is unreachable.';
     if (response === null) return res.destroy();
     res.setHeader('content-type', 'application/json');
     res.end(JSON.stringify({ choices: [{ message: { content: response } }] }));
@@ -165,7 +166,7 @@ test('a write task runs in a detached checkout and repairs one failed container 
     f.configure(); f.bind(['analysis', 'development', 'testing']);
     const input = { ...f.input, goal: 'Update the menu status text.', mode: 'workspace_write' };
     const patch = (from, to) => `diff --git a/menu.txt b/menu.txt\n--- a/menu.txt\n+++ b/menu.txt\n@@ -1 +1 @@\n-${from}\n+${to}\n`;
-    f.responses.push(patch('configured menu host unavailable', 'needs correction'), 'Check the revised menu text.',
+    f.responses.push(analysisReport('The menu text needs updating.'), patch('configured menu host unavailable', 'needs correction'), 'Check the revised menu text.',
       patch('needs correction', 'menu ready'));
     writeFileSync(join(f.home, 'runners.json'), JSON.stringify({ [f.tree]: { test: {
       docker: process.env.AI_ORCHESTRATOR_TEST_DOCKER, image: 'nginx:1.27-alpine', executable: '/bin/grep', args: ['-Fx', 'menu ready', 'menu.txt'] } } }));
@@ -174,7 +175,7 @@ test('a write task runs in a detached checkout and repairs one failed container 
     const final = submitTask(f.db, f.home, input);
     const history = resumeTask(f.db, task.task_id);
     assert.equal(final.status, 'done', JSON.stringify({ blocker: final.blocker, evidence: history.events }));
-    assert.deepEqual(final.decision.selected, ['development', 'testing']);
+    assert.deepEqual(final.decision.selected, ['analysis', 'development', 'testing']);
     assert.deepEqual(history.events.flatMap(event => event.execution ? [event.execution.exit_code] : []), [1, 0]);
     assert.equal(final.call_counts.development, 2);
     assert.equal(readFileSync(join(f.tree, 'menu.txt'), 'utf8'), 'configured menu host unavailable\n');
@@ -185,7 +186,7 @@ test('a write task runs in a detached checkout and repairs one failed container 
 test('failed patch is recoverable on the same task without repeating development', async t => {
   const f = await fixture(t);
   f.configure(); f.bind(['analysis', 'development', 'testing']);
-  f.responses.push('An explanation instead of a patch.');
+  f.responses.push(analysisReport('The menu text needs updating.'), 'An explanation instead of a patch.');
   const task = submitTask(f.db, f.home, { ...f.input, mode: 'workspace_write' });
   await f.run({ development: 0.9 });
   const call = await f.connect();
@@ -251,6 +252,139 @@ test('an unusable decision can only be resent with the original call-specific ap
   assert.equal(final.call_counts.router, 2);
   assert.equal(final.status, 'done', JSON.stringify(final.blocker));
   assert.equal(resolveTask(f.db, approve).status, 'done');
+});
+
+test('analysis reads repository evidence and gives a cited conclusion on one task', async t => {
+  const f = await fixture(t);
+  f.configure(); f.bind(['analysis']);
+  const settings = JSON.parse(readFileSync(f.configFile, 'utf8'));
+  settings.roles.analysis.evidence_worktrees = [f.tree];
+  writeFileSync(f.configFile, JSON.stringify(settings));
+  const task = submitTask(f.db, f.home, f.input);
+  f.responses.push(JSON.stringify({ outcome: 'need_evidence', requests: [{ kind: 'read_file', path: 'menu.txt' }] }),
+    JSON.stringify({ outcome: 'analysis_complete', conclusion: 'The tracked file identifies an unavailable host.', evidence_refs: ['E1-1'], hypotheses: [], open_questions: [] }));
+  await f.run({ analysis: 0.9 });
+  const result = resumeTask(f.db, task.task_id);
+  assert.equal(result.closed, true);
+  assert.equal(result.report.conclusion, 'The tracked file identifies an unavailable host.');
+  assert.deepEqual(result.steps.map(step => step.phase), ['router', 'analysis']);
+  assert.equal(result.calls.filter(call => call.role === 'analysis').length, 2);
+  assert.match(JSON.stringify(f.chat[1]), /configured menu host unavailable/);
+});
+
+test('planning-only output cannot complete automatic analysis', async t => {
+  const f = await fixture(t);
+  f.configure(); f.bind(['analysis']);
+  const task = submitTask(f.db, f.home, f.input);
+  f.responses.push('First inspect the repository, then provide a conclusion.');
+  await f.run({ analysis: 0.9 });
+  const result = submitTask(f.db, f.home, f.input);
+  assert.equal(result.task_id, task.task_id);
+  assert.equal(result.status, 'failed');
+  assert.equal(result.blocker.code, 'analysis_result_invalid');
+  assert.equal(resumeTask(f.db, task.task_id).closed, false);
+});
+
+test('a safe rejection is persisted and retried by a reopened worker on the same stage', async t => {
+  const f = await fixture(t);
+  f.configure(); f.bind(['analysis']);
+  const input = submit.parse({ ...f.input, retry_policy: { max_attempts: 3, base_delay_ms: 60_000 } });
+  const task = submitTask(f.db, f.home, input);
+  await runOne(f.db, f.home, async () => new Response(null, { status: 429 }));
+  const waiting = submitTask(f.db, f.home, input);
+  assert.equal(waiting.status, 'retry_waiting');
+  assert.ok(waiting.next_retry_at > Date.now());
+  const connection = openStore(f.home);
+  try {
+    assert.equal(await f.run({ analysis: 0.9 }, connection), false);
+    const retry = { task_id: task.task_id, action: 'retry_now', call_id: waiting.blocker.call_id };
+    assert.equal(resolveTask(connection, retry).status, 'queued');
+    assert.equal(resolveTask(connection, retry).status, 'queued');
+    assert.equal(await f.run({ analysis: 0.9 }, connection), true);
+    const result = resumeTask(connection, task.task_id);
+    assert.equal(result.closed, true);
+    assert.deepEqual(result.calls.filter(call => call.role === 'router').map(call => call.attempt_no), [1, 2]);
+    assert.equal(result.calls[1].retry_of_call_id, retry.call_id);
+    assert.equal(resolveTask(connection, retry).status, 'done');
+  } finally { connection.close(); }
+});
+
+test('a due retry resumes automatically without an action from the caller', async t => {
+  const f = await fixture(t);
+  f.configure(); f.bind(['analysis']);
+  const input = submit.parse({ ...f.input, retry_policy: { max_attempts: 2, base_delay_ms: 0 } });
+  const task = submitTask(f.db, f.home, input);
+  await runOne(f.db, f.home, async () => new Response(null, { status: 429 }));
+  assert.equal(submitTask(f.db, f.home, input).status, 'retry_waiting');
+  await f.worker();
+  const history = resumeTask(f.db, task.task_id);
+  assert.equal(history.closed, true);
+  assert.equal(history.calls.filter(call => call.role === 'router').length, 2);
+  assert.equal(history.events.filter(event => event.category === 'user_approval').length, 0);
+});
+
+test('required children gate the original parent and retain their origin', async t => {
+  const f = await fixture(t);
+  f.configure(); f.bind(['analysis']);
+  const root = submitTask(f.db, f.home, f.input);
+  const routerStep = resumeTask(f.db, root.task_id).steps[0].id;
+  const input = submit.parse({ ...f.input, idempotency_key: 'child', parent_task_id: root.task_id,
+    parent_step_id: routerStep, relation: 'analysis_child' });
+  const child = submitTask(f.db, f.home, input);
+  assert.equal(child.root_task_id, root.task_id);
+  assert.equal(submitTask(f.db, f.home, f.input).status, 'waiting_on_child');
+  await f.run({ analysis: 0.9 });
+  assert.equal(submitTask(f.db, f.home, input).status, 'done');
+  assert.equal(submitTask(f.db, f.home, f.input).status, 'queued');
+  await f.run({ analysis: 0.9 });
+  const result = resumeTask(f.db, root.task_id);
+  assert.equal(result.closed, true);
+  assert.equal(result.children[0].task_id, child.task_id);
+  assert.equal(result.children[0].parent_step_id, routerStep);
+});
+
+test('an analysis model can delegate a child and finish after receiving its result', async t => {
+  const f = await fixture(t);
+  f.configure(); f.bind(['analysis']);
+  const task = submitTask(f.db, f.home, f.input);
+  f.responses.push(JSON.stringify({ outcome: 'need_child', title: 'Review menu configuration', goal: 'Identify the configured behavior.' }),
+    analysisReport('The child identified the configured behavior.'), analysisReport('The parent integrated the child conclusion.'));
+  await f.run({ analysis: 0.9 });
+  const waiting = submitTask(f.db, f.home, f.input);
+  assert.equal(waiting.status, 'waiting_on_child');
+  assert.equal(waiting.children.length, 1);
+  assert.equal(waiting.children[0].parent_step_id, resumeTask(f.db, task.task_id).steps[1].id);
+  await f.run({ analysis: 0.9 });
+  await f.run({ analysis: 0.9 });
+  const result = resumeTask(f.db, task.task_id);
+  assert.equal(result.closed, true);
+  assert.equal(result.children[0].status, 'done');
+  assert.equal(result.report.conclusion, 'The parent integrated the child conclusion.');
+  assert.match(JSON.stringify(f.chat.at(-1)), /The child identified the configured behavior/);
+});
+
+test('analysis, development, patch and local verification remain one continuous task', async t => {
+  const f = await fixture(t);
+  f.configure(); f.bind(['analysis', 'development', 'testing']);
+  const input = { ...f.input, mode: 'workspace_write' };
+  const patch = `diff --git a/menu.txt b/menu.txt\n--- a/menu.txt\n+++ b/menu.txt\n@@ -1 +1 @@\n-configured menu host unavailable\n+menu ready\n`;
+  f.responses.push(JSON.stringify({ outcome: 'analysis_complete', conclusion: 'The menu text is unavailable.', evidence_refs: [], hypotheses: [], open_questions: [] }), patch);
+  // Node plays the configured container CLI in this fixture and validates the actual checkout.
+  writeFileSync(join(f.tree, 'run'), `process.exit(process.argv.includes('--network=none') && require('fs').readFileSync('menu.txt', 'utf8').trim() === 'menu ready' ? 0 : 1);`);
+  execFileSync('git', ['-C', f.tree, 'add', 'run']);
+  execFileSync('git', ['-C', f.tree, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-m', 'Add fixture runner']);
+  writeFileSync(join(f.home, 'runners.json'), JSON.stringify({ [f.tree]: { test: {
+    docker: process.execPath, image: 'fixture:local', executable: '/bin/check' } } }));
+  const task = submitTask(f.db, f.home, { ...input, acceptance_criteria: ['The checked out menu says menu ready.'] });
+  await f.run({ development: 0.9 });
+  const result = submitTask(f.db, f.home, { ...input, acceptance_criteria: ['The checked out menu says menu ready.'] });
+  assert.equal(result.task_id, task.task_id);
+  assert.equal(result.status, 'done', JSON.stringify(result.blocker));
+  const history = resumeTask(f.db, task.task_id);
+  assert.deepEqual(history.steps.map(step => step.phase), ['router', 'analysis', 'development', 'apply_patch', 'testing', 'run_tests']);
+  assert.equal(history.steps.at(-1).status, 'done');
+  assert.equal(history.calls.filter(call => call.role === 'development').length, 1);
+  assert.equal(readFileSync(join(result.checkout, 'menu.txt'), 'utf8').trim(), 'menu ready');
 });
 
 test('setup creates a local template and preserves configured roles and credentials', async t => {

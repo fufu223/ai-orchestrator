@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { transaction } from './database.js';
+import { isSafeTransient, retryDiagnostic } from './retry.js';
 import { callView, effectiveStatus } from './tasks.js';
 import { Fault, fingerprint, guard } from './protection.js';
 import type { Role, Submit } from './contract.js';
@@ -23,7 +24,7 @@ const response = z.object({ model: z.string().optional(), answers: z.record(z.st
 export type Decision = { scores: Partial<Record<Role, number>>; selected: Role[]; adjustments: string[] };
 
 export async function routeTask(db: DatabaseSync, task: string, step: string, input: Submit, key: string,
-  retry: string | null, send?: typeof fetch, proxyUrl?: string) {
+  retry: string | null, send?: typeof fetch, proxyUrl?: string, safeRetry = false) {
   const eligible = rolesInOrder.filter(role => input.mode === 'workspace_write' || role !== 'development');
   const body = { model: 'jev-1.14', state: JSON.stringify({ goal: input.goal, constraints: input.constraints,
     acceptance_criteria: input.acceptance_criteria, mode: input.mode }),
@@ -34,14 +35,14 @@ export async function routeTask(db: DatabaseSync, task: string, step: string, in
   const claim = transaction(db, () => {
     const previous = db.prepare('SELECT * FROM calls WHERE step_id=? ORDER BY attempt_no DESC LIMIT 1').get(step);
     if (previous && !retry) return { cached: callView(previous) };
-    if (retry && (!previous || previous.id !== retry || previous.input_hash !== hash || previous.attempt_no !== 1 || effectiveStatus(previous) !== 'unknown'))
+    if (retry && (!previous || previous.id !== retry || previous.input_hash !== hash || effectiveStatus(previous) !== 'unknown' || (safeRetry && !isSafeTransient(JSON.parse(String(previous.diagnostic ?? 'null'))))))
       throw new Fault('invalid_retry', 'Retry requires the original unknown Jev call.');
     if (previous) db.prepare("UPDATE calls SET status='unknown' WHERE id=?").run(retry);
     else db.prepare("UPDATE steps SET status='claimed' WHERE id=?").run(step);
     const id = randomUUID();
     db.prepare(`INSERT INTO calls(id,task_id,step_id,input_hash,role,endpoint,model,summary,original_input,status,owner,attempt_no,retry_of_call_id,started)
       VALUES(?,?,?,?,'router','opencode-go/systemone',?,'Select workflow roles','{}','running',?,?,?,?)`)
-      .run(id, task, step, hash, body.model, process.pid, previous ? 2 : 1, retry, Date.now());
+      .run(id, task, step, hash, body.model, process.pid, previous ? Number(previous.attempt_no) + 1 : 1, retry, Date.now());
     return { id };
   });
   if (claim.cached) return claim.cached;
@@ -55,7 +56,7 @@ export async function routeTask(db: DatabaseSync, task: string, step: string, in
       headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     if (!reply.ok) {
       void reply.body?.cancel().catch(() => {});
-      throw new Fault('router_http_error', `OpenCode Go returned HTTP ${reply.status}.`);
+      throw Object.assign(new Fault('router_http_error', `OpenCode Go returned HTTP ${reply.status}.`), { status: reply.status, headers: reply.headers });
     }
     const reader = reply.body?.getReader();
     if (!reader) throw new Fault('router_invalid_response', 'System One returned no response body.');
@@ -78,6 +79,9 @@ export async function routeTask(db: DatabaseSync, task: string, step: string, in
     const selected = eligible.filter(role => scores[role]! >= 0.7);
     const adjustments: string[] = [];
     if (!selected.length) { selected.push('analysis'); adjustments.push('No score reached 0.7. Added analysis.'); }
+    if (selected.includes('development') && !selected.includes('analysis')) {
+      selected.push('analysis'); adjustments.push('Development requires analysis.');
+    }
     if (selected.includes('development') && !selected.includes('testing')) {
       selected.push('testing'); adjustments.push('Development requires testing.');
     }
@@ -87,7 +91,7 @@ export async function routeTask(db: DatabaseSync, task: string, step: string, in
     const diagnostic = err instanceof Fault ? { code: err.code, message: err.message }
       : { code: 'router_unusable_response', message: 'No usable System One response. Verify the endpoint, credentials and provider status.' };
     db.prepare("UPDATE calls SET status='unknown',elapsed_ms=?,diagnostic=? WHERE id=?")
-      .run(Date.now() - started, JSON.stringify(diagnostic), claim.id);
+      .run(Date.now() - started, JSON.stringify({ ...diagnostic, ...retryDiagnostic(err) }), claim.id);
     return callView(byId(claim.id));
   } finally {
     await transport?.close();

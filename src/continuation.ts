@@ -21,6 +21,10 @@ function state(db: DatabaseSync, id: string) {
   const patchStep = !task.closed && step?.kind === 'local' && step.phase === 'apply_patch' && Boolean(auto?.checkout);
   const directions = () => {
     if (status === 'done') return {kind:'done',message:'Task completed.'};
+    if (status === 'waiting_on_child' || status === 'retry_waiting')
+      return {kind:'wait',message: status === 'waiting_on_child' ? 'The Worker is waiting for a required child task.' : 'The Worker will retry this stage at the scheduled time.'};
+    if (blocker?.code === 'transient_retry_exhausted')
+      return {kind:'retry_now',tool:'resolve_task',call_id:blocker.call_id,message:'Retry this rejected or unsent call on the same task.'};
     if (callStatus === 'unknown') {
       const retryable = !auto || (blocker?.code === 'unknown_call' && blocker.retryable);
       return {kind:'unknown_call',call_id:latest!.id,role:latest!.role,diagnostic:JSON.parse(String(latest!.diagnostic ?? 'null')),
@@ -34,7 +38,7 @@ function state(db: DatabaseSync, id: string) {
         return {kind:'record_progress',tool:'record_progress',message:'Apply the correction in the recorded checkout. Complete this same local step with category verified and evidence of the work.'};
       if (status === 'failed' && patchFailures.has(blocker?.code ?? '') && patchStep && step?.status === 'claimed')
         return {kind:'take_over_local',tool:'continue_task',message:'Use action take_over_local to repair the failed patch in the recorded checkout.'};
-      if (status === 'blocked' && ['runner_required','configuration_required','worktree_changed'].includes(blocker?.code ?? ''))
+      if (status === 'blocked' && ['runner_required','configuration_required','worktree_changed','evidence_denied'].includes(blocker?.code ?? ''))
         return {kind:'resume',tool:'continue_task',message:'Correct the recorded blocker, then request action resume to queue the same task.'};
       return {kind:'inspect',tool:'resume_task',message:blocker?.message ?? 'Read the existing task history.'};
     }

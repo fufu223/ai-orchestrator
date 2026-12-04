@@ -63,6 +63,13 @@ export function unpackReply(protocol: Protocol, reply: any) {
 
 export { validateEndpoint };
 
+export function requireEvidenceAccess(dir: string, input: Pick<Delegate, 'role' | 'model' | 'provider'>, root: string, binding?: Binding) {
+  const profile = resolveProfile(dir, input, binding);
+  const comparable = (v: string) => process.platform === 'win32' ? normalize(v).toLowerCase() : normalize(v);
+  if (!profile.evidence_worktrees.some(v => comparable(v) === comparable(root)))
+    throw new Fault('evidence_denied', 'Allow this worktree for this role in config.json before sending source evidence.', 'input.evidence');
+}
+
 export function selectProvider(dir: string, input: Delegate, root: string, binding?: Binding) {
   const p = resolveProfile(dir, input, binding);
   const key = p.apiKey;
@@ -71,9 +78,7 @@ export function selectProvider(dir: string, input: Delegate, root: string, bindi
   guard(p.selectors, 'selectors', secrets);
   guard([p.model, p.alias, p.base_url], 'profile', secrets);
   const url = validateEndpoint(p.base_url);
-  const comparable = (v: string) => process.platform === 'win32' ? normalize(v).toLowerCase() : normalize(v);
-  if (input.evidence.length && !p.evidence_worktrees.some(v => comparable(v) === comparable(root)))
-    throw new Fault('evidence_denied', 'Send a factual summary or allow this worktree for this role in config.json.', 'input.evidence');
+  if (input.evidence.length) requireEvidenceAccess(dir, input, root, binding);
   const { goal, question, facts, constraints, evidence } = input;
   const messages: Message[] = [{ role: 'system', content: instructions[input.role] },
     { role: 'user', content: JSON.stringify({ goal, constraints, facts, question, ...(evidence.length ? { evidence } : {}) }) }];
@@ -103,7 +108,7 @@ export function selectProvider(dir: string, input: Delegate, root: string, bindi
           headers: { ...headers, 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify(body) });
         if (!response.ok) {
           await response.body?.cancel().catch(() => {});
-          throw Object.assign(new Error('Model provider returned an HTTP error.'), { status: response.status });
+          throw Object.assign(new Error('Model provider returned an HTTP error.'), { status: response.status, headers: response.headers });
         }
         return unpackReply(p.protocol, await response.json());
       };

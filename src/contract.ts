@@ -9,6 +9,15 @@ export const role = z.enum(['analysis', 'development', 'testing', 'documentation
 export const binding = z.strictObject({ source: z.literal('local'), provider: key, model: key,
   reasoning_effort: z.enum(['low','high','max']).optional() });
 export const roleMap = z.partialRecord(role, binding);
+const retryPolicy = z.strictObject({ mode: z.enum(['manual', 'automatic']).default('automatic'), max_attempts: z.int().min(1).max(5).default(3), base_delay_ms: z.int().min(0).max(600_000).default(2000) });
+const childFields = {
+  parent_task_id: z.uuid().optional(), parent_step_id: z.uuid().optional(),
+  relation: z.enum(['analysis_child', 'development_child', 'evidence_child', 'manual_follow_up']).optional()
+};
+const childCheck = (value: { parent_task_id?: string; parent_step_id?: string; relation?: string }, ctx: z.RefinementCtx) => {
+  if (Boolean(value.parent_task_id) !== Boolean(value.parent_step_id) || (value.relation && !value.parent_task_id))
+    ctx.addIssue({ code: 'custom', path: ['parent_task_id'], message: 'A child requires both the parent task and its stage.' });
+};
 export const workflow = z.strictObject({ title: text, goal: text, worktree: text, idempotency_key: key,
   stages: z.array(role).min(1).max(5).refine(xs => new Set(xs).size === xs.length, 'Use each role once.'),
   overrides: roleMap.optional() });
@@ -37,14 +46,15 @@ export const find = z.strictObject({ worktree: text.refine(isAbsolute, 'Use an a
 export type Continuation = z.infer<typeof continuation>;
 export const submit = z.strictObject({
   title: text, goal: text, worktree: text, constraints: list, acceptance_criteria: list,
-  mode: z.enum(['read_only', 'workspace_write']).default('read_only'), idempotency_key: key
-});
-export const resolve = z.strictObject({ task_id: z.uuid(), action: z.enum(['resume', 'retry_call']),
+  mode: z.enum(['read_only', 'workspace_write']).default('read_only'), idempotency_key: key,
+  retry_policy: retryPolicy.optional(), ...childFields
+}).superRefine(childCheck);
+export const resolve = z.strictObject({ task_id: z.uuid(), action: z.enum(['resume', 'retry_call', 'retry_now']),
   call_id: z.uuid().optional(), user_authorization: text.optional() }).superRefine((value, ctx) => {
-  for (const field of ['call_id', 'user_authorization'] as const) {
-    if (Boolean(value[field]) !== (value.action === 'retry_call'))
-      ctx.addIssue({ code: 'custom', path: [field], message: 'Required only for retry_call.' });
-  }
+  if (Boolean(value.call_id) !== (value.action !== 'resume'))
+    ctx.addIssue({ code: 'custom', path: ['call_id'], message: 'A retry requires its current call ID.' });
+  if (Boolean(value.user_authorization) !== (value.action === 'retry_call'))
+    ctx.addIssue({ code: 'custom', path: ['user_authorization'], message: 'Required only for an unknown call.' });
 });
 export type Submit = z.infer<typeof submit>;
 export type Resolution = z.infer<typeof resolve>;

@@ -5,6 +5,7 @@ import { transaction } from './database.js';
 import { Fault, fingerprint, guard } from './protection.js';
 import { snapshot } from './worktree.js';
 import { advanceWorkflow } from './workflow.js';
+import { taskRelation, taskChildren } from './task-graph.js';
 
 function addStep(db: DatabaseSync, task: string, step: Create['first_step']) {
   const id = randomUUID();
@@ -105,7 +106,8 @@ export function resumeTask(db: DatabaseSync, task: string) {
       .map(({ result, ...e }) => ({ ...e, category: e.category, evidence: JSON.parse(String(e.evidence)), execution: JSON.parse(String(result)).execution ?? null }));
     const calls = db.prepare('SELECT * FROM calls WHERE task_id=? ORDER BY rowid').all(task).map(callView);
     return { task_id: task, title: row.title, goal: row.goal, closed: Boolean(row.closed), original: JSON.parse(String(row.snapshot)),
-      workflow: JSON.parse(String(row.workflow ?? 'null')), steps, events, verified_facts: events.filter(e => e.category === 'verified'), model_opinions: calls.filter(c => c.status === 'done'),
+      ...taskRelation(db, task), children: taskChildren(db, task), report: JSON.parse(String(row.result ?? 'null')),
+       workflow: JSON.parse(String(row.workflow ?? 'null')), steps, events, verified_facts: events.filter(e => e.category === 'verified'), model_opinions: calls.filter(c => c.status === 'done'),
       unknown_calls: calls.filter(c => c.status === 'unknown'), calls, todo: steps.filter(s => s.status !== 'done') };
   }, false);
   let current = null;

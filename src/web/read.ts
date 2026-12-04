@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { transaction } from '../database.js';
 import { effectiveStatus } from '../tasks.js';
+import { taskActionState, taskChildren, taskRelation } from '../task-graph.js';
 import type { Role } from '../contract.js';
 
 type DbRow = Record<string, unknown>;
@@ -10,7 +11,7 @@ const roleByPhase: Record<string, Role> = {
   analysis: 'analysis', development: 'development', apply_patch: 'development',
   testing: 'testing', run_tests: 'testing', documentation: 'documentation', write_docs: 'documentation', review: 'review'
 };
-const statuses = ['queued', 'running', 'blocked', 'failed', 'done', 'open'] as const;
+const statuses = ['queued', 'running', 'blocked', 'failed', 'done', 'open', 'retry_waiting', 'waiting_on_child'] as const;
 type TaskStatus = typeof statuses[number];
 
 const asText = (value: unknown) => value === null || value === undefined ? '' : String(value);
@@ -90,9 +91,12 @@ function viewEvent(event: DbRow) {
 }
 
 function stepStatus(step: DbRow, calls: DbRow[]) {
-  const statuses = calls.map(callStatus);
-  if (statuses.includes('running')) return 'running';
-  if (statuses.includes('unknown')) return 'blocked';
+  const latest = calls.at(-1);
+  if (latest) {
+    const status = callStatus(latest);
+    if (status === 'running') return 'running';
+    if (status === 'unknown') return 'blocked';
+  }
   if (asText(step.status) === 'done') return 'done';
   if (asText(step.status) === 'claimed') return 'running';
   return 'waiting';
@@ -138,7 +142,7 @@ function buildTimeline(steps: DbRow[], calls: DbRow[], events: DbRow[]) {
     ];
     const ended = finished.length ? Math.max(...finished) : null;
     const status = stepStatus(step, rawCalls);
-    const error = [...calls].reverse().find(call => call.status === 'unknown')?.diagnostic ?? null;
+    const error = latest?.status === 'unknown' ? latest.diagnostic : null;
     const seq = asNumber(step.seq);
     return {
       step_id: id,
@@ -155,7 +159,7 @@ function buildTimeline(steps: DbRow[], calls: DbRow[], events: DbRow[]) {
       started,
       ended,
       duration_ms: started !== null && ended !== null ? Math.max(0, ended - started) : null,
-      retries: Math.max(0, calls.length - 1),
+      retries: calls.filter(call => call.retry_of_call_id).length,
       calls,
       events,
       error,
@@ -169,8 +173,14 @@ function taskStatus(task: DbRow, calls: DbRow[]) {
   const automatic = task.auto_status ? asText(task.auto_status) as TaskStatus : null;
   if (automatic) return automatic;
   if (asNumber(task.closed) === 1) return 'done';
-  if (calls.some(call => callStatus(call) === 'unknown')) return 'blocked';
-  if (calls.some(call => callStatus(call) === 'running')) return 'running';
+  const latestByStep = new Map<unknown, DbRow>();
+  for (const call of calls) {
+    const latest = latestByStep.get(call.step_id);
+    if (!latest || asNumber(call.attempt_no) > asNumber(latest.attempt_no)) latestByStep.set(call.step_id, call);
+  }
+  const latestStatuses = [...latestByStep.values()].map(callStatus);
+  if (latestStatuses.includes('unknown')) return 'blocked';
+  if (latestStatuses.includes('running')) return 'running';
   return 'open';
 }
 
@@ -292,8 +302,9 @@ function loadContext(db: DatabaseSync, task: DbRow): Context {
   };
 }
 
-function currentOf(timeline: ReturnType<typeof buildTimeline>) {
-  const step = timeline.find(node => node.status !== 'done') ?? timeline.at(-1) ?? null;
+function currentOf(timeline: ReturnType<typeof buildTimeline>, terminal: boolean) {
+  if (terminal) return null;
+  const step = timeline.find(node => node.status !== 'done') ?? null;
   if (!step) return null;
   return {
     step_id: step.step_id, label: step.label, kind: step.kind, phase: step.phase, role: step.role, status: step.status,
@@ -301,8 +312,43 @@ function currentOf(timeline: ReturnType<typeof buildTimeline>) {
   };
 }
 
+function graphOf(db: DatabaseSync, task: DbRow) {
+  const id = asText(task.id);
+  let relation = { root_task_id: id, parent_task_id: null as string | null, parent_step_id: null as string | null, relation: 'root', orchestration_id: id };
+  let children: ReturnType<typeof taskChildren> = [];
+  try { relation = taskRelation(db, id); children = taskChildren(db, id); } catch { /* Legacy fixtures may not contain task graph columns. */ }
+  const ancestors: (typeof relation & { task_id: string })[] = [];
+  const seen = new Set([id]);
+  let parentId = relation.parent_task_id;
+  while (parentId && !seen.has(parentId)) {
+    seen.add(parentId);
+    try {
+      const parent = taskRelation(db, parentId);
+      ancestors.push({ ...parent, task_id: parentId });
+      parentId = parent.parent_task_id;
+    } catch { break; }
+  }
+  const descendants: typeof children = [];
+  const pending = [...children];
+  for (let i = 0; i < pending.length; i++) {
+    const child = pending[i]!;
+    if (seen.has(child.task_id)) continue;
+    seen.add(child.task_id);
+    descendants.push(child);
+    if (child.children_count) {
+      try { pending.push(...taskChildren(db, child.task_id)); } catch { /* Keep the verified descendants. */ }
+    }
+  }
+  return { relation, children, ancestors, descendants };
+}
+
+function actionsOf(db: DatabaseSync, id: string) {
+  try { return taskActionState(db, id); }
+  catch { return { status: 'open', blocker: null, next_retry_at: null }; }
+}
+
 function summaryOf(task: DbRow, context: Context) {
-  const current = currentOf(context.timeline);
+  const current = currentOf(context.timeline, context.status === 'done' || context.status === 'failed');
   const decision = decisionView(task.decision);
   const bindings = bindingsView(task.bindings);
   const mode = context.request.mode;
@@ -320,7 +366,7 @@ function summaryOf(task: DbRow, context: Context) {
     model: current?.model ?? null,
     step: current ? { step_id: current.step_id, label: current.label, status: current.status } : null,
     steps_done: context.timeline.filter(node => node.status === 'done').length,
-    steps_total: context.timeline.length,
+    steps_total: context.timeline.length + (workflowView(task.workflow)?.remaining.length ?? 0),
     current_step: current,
     blocker: blockerView(task.blocker),
     decision: decision ? { selected: decision.selected, adjustments: decision.adjustments, scores: decision.scores } : null,
@@ -332,28 +378,38 @@ function summaryOf(task: DbRow, context: Context) {
   };
 }
 
-export function listTasks(db: DatabaseSync, options: { status?: string; q?: string; limit?: number } = {}) {
+function taskSummary(db: DatabaseSync, task: DbRow, context: Context) {
+  const base = summaryOf(task, context);
+  const id = asText(task.id);
+  const actions = actionsOf(db, id);
+  return { ...base, status: task.auto_status ? actions.status : base.status, next_retry_at: actions.next_retry_at, task_id: id, root_task_id: asText(task.root_task_id) || id,
+    parent_task_id: asText(task.parent_task_id) || null, parent_step_id: asText(task.parent_step_id) || null,
+    relation: asText(task.relation) || 'root', children_count: asNumber(task.children_count) };
+}
+
+export function listTasks(db: DatabaseSync, options: { status?: string; q?: string; limit?: number; rootsOnly?: boolean } = {}) {
   return transaction(db, () => {
     const rows = db.prepare(`SELECT t.*, a.status AS auto_status, a.blocker, a.decision, a.bindings,
       a.checkout, a.changes, a.owner, a.claimed_at, a.input, a.decision AS decision_raw
       FROM tasks t LEFT JOIN automation a ON a.task_id=t.id
       ORDER BY COALESCE(t.created,0) DESC, t.rowid DESC LIMIT 500`).all() as DbRow[];
-    const all = rows.map(task => summaryOf(task, loadContext(db, task)));
-    const counts: Record<string, number> = { all: all.length, active: 0, queued: 0, running: 0, blocked: 0, failed: 0, done: 0, open: 0 };
-    for (const task of all) {
+    const all = rows.map(task => taskSummary(db, task, loadContext(db, task)));
+    const visible = options.rootsOnly ? all.filter(task => !task.parent_task_id) : all;
+    const counts: Record<string, number> = { all: visible.length, active: 0, queued: 0, running: 0, blocked: 0, failed: 0, done: 0, open: 0 };
+    for (const task of visible) {
       counts[task.status] = (counts[task.status] ?? 0) + 1;
-      if (['queued', 'running', 'open'].includes(task.status)) counts.active++;
+      if (['queued', 'running', 'open', 'retry_waiting', 'waiting_on_child'].includes(task.status)) counts.active++;
     }
     const status = options.status && (['all', 'active', 'exceptions', ...statuses].includes(options.status)) ? options.status : 'all';
     const query = (options.q ?? '').trim().toLowerCase();
-    const tasks = all
+    const tasks = visible
       .filter(task => status === 'all'
-        || (status === 'active' ? ['queued', 'running', 'open'].includes(task.status)
+        || (status === 'active' ? ['queued', 'running', 'open', 'retry_waiting', 'waiting_on_child'].includes(task.status)
           : status === 'exceptions' ? ['blocked', 'failed'].includes(task.status) : task.status === status))
       .filter(task => !query || task.title.toLowerCase().includes(query) || task.goal.toLowerCase().includes(query) || task.id.toLowerCase().includes(query))
       .sort((a, b) => (b.updated ?? 0) - (a.updated ?? 0))
       .slice(0, Math.min(Math.max(options.limit ?? 100, 1), 500));
-    return { tasks, counts, total: all.length, generated_at: Date.now() };
+    return { tasks, counts, total: visible.length, generated_at: Date.now() };
   }, false);
 }
 
@@ -371,9 +427,16 @@ export function getTask(db: DatabaseSync, id: string) {
     const decision = decisionView(task.decision) ?? decisionView(routerResult ?? null);
     const workflow = workflowView(task.workflow);
     const bindings = bindingsView(task.bindings) ?? workflow?.roles ?? null;
-    const summary = summaryOf(task, context);
+    const graph = graphOf(db, task);
+    const actions = actionsOf(db, id);
+    const summary = { ...taskSummary(db, task, context), ...graph.relation, children_count: graph.children.length };
     return {
       generated_at: Date.now(),
+      relation: graph.relation,
+      children: graph.children,
+      graph: { ancestors: graph.ancestors, descendants: graph.descendants },
+      actions,
+      report: parseJson(task.result),
       task: {
         ...summary,
         goal: clip(task.goal, 4000),
@@ -384,7 +447,7 @@ export function getTask(db: DatabaseSync, id: string) {
         worktree: snapshotView(task.snapshot),
         workflow
       },
-      blocker: blockerView(task.blocker),
+      blocker: actions.blocker ?? blockerView(task.blocker),
       worker: {
         automatic,
         owner: task.owner === null || task.owner === undefined ? null : asNumber(task.owner),
@@ -407,7 +470,7 @@ export function getTask(db: DatabaseSync, id: string) {
         steps: context.timeline.length,
         done: context.timeline.filter(node => node.status === 'done').length,
         calls: context.calls.length,
-        retries: context.calls.filter(call => asNumber(call.attempt_no) > 1).length,
+        retries: context.calls.filter(call => call.retry_of_call_id).length,
         unknown: context.calls.filter(call => callStatus(call) === 'unknown').length
       }
     };

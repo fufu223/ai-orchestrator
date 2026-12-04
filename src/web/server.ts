@@ -6,6 +6,8 @@ import type { AddressInfo } from 'node:net';
 import type { DatabaseSync } from 'node:sqlite';
 import { ZodError } from 'zod';
 import { configuredSecrets, listProviders, listRoleModels, listRouterSettings, saveProvider, saveRoleModels, saveRouterSettings } from '../catalog.js';
+import { resolveTask } from '../automation.js';
+import { resolve as taskResolution } from '../contract.js';
 import { Fault, redact } from '../protection.js';
 import { getTask, listTasks } from './read.js';
 import { probeProvider } from '../provider-probe.js';
@@ -132,6 +134,32 @@ export async function startWebServer(db: DatabaseSync, dir: string, options: Web
       }
       return;
     }
+    const taskActionMatch = /^\/api\/tasks\/([^/]+)\/actions$/.exec(path);
+    if (req.method === 'POST' && taskActionMatch) {
+      if (req.headers.origin !== `http://${authority}`) {
+        sendError(res, 403, 'invalid_origin', '请从本机监控页面执行任务操作。');
+        return;
+      }
+      if (req.headers['content-type']?.split(';')[0]?.trim().toLowerCase() !== 'application/json') {
+        sendError(res, 415, 'unsupported_media_type', '任务操作请求必须使用 JSON。');
+        return;
+      }
+      try {
+        const id = decodeURIComponent(taskActionMatch[1]!);
+        const body = await readSettingsBody(req);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Fault('invalid_action', '任务操作请求必须是 JSON 对象。');
+        const input = taskResolution.parse({ ...(body as Record<string, unknown>), task_id: id });
+        const result = resolveTask(db, input);
+        sendJson(res, 200, result, redactor(dir));
+      } catch (error) {
+        if (error instanceof ZodError) sendError(res, 400, 'invalid_action', '请检查任务操作及调用 ID。');
+        else if (error instanceof Fault) {
+          const status = error.code === 'not_found' ? 404 : error.code === 'authorization_required' ? 403 : 400;
+          sendError(res, status, error.code, error.message);
+        } else throw error;
+      }
+      return;
+    }
     if (req.method !== 'GET') { sendError(res, 405, 'method_not_allowed', '此接口不支持该请求方法。'); return; }
     if (modelSettings || providerSettings || routerSettings) {
       try { sendJson(res, 200, routerSettings ? listRouterSettings(dir) : providerSettings ? listProviders(dir) : listRoleModels(dir), redactor(dir)); }
@@ -152,7 +180,8 @@ export async function startWebServer(db: DatabaseSync, dir: string, options: Web
       const status = url.searchParams.get('status') ?? 'all';
       const query = (url.searchParams.get('q') ?? '').slice(0, 120);
       const limit = Number(url.searchParams.get('limit') ?? 100);
-      sendJson(res, 200, listTasks(db, { status, q: query, limit: Number.isFinite(limit) ? limit : 100 }), scrub);
+      const rootsOnly = url.searchParams.get('roots') === '1';
+      sendJson(res, 200, listTasks(db, { status, q: query, limit: Number.isFinite(limit) ? limit : 100, rootsOnly }), scrub);
       return;
     }
     const match = /^\/api\/tasks\/([^/]+)$/.exec(path);

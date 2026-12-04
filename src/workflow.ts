@@ -15,7 +15,7 @@ const stages: Record<Role, Phase[]> = {
   documentation: ['documentation','write_docs'], review: ['review']
 };
 const descriptions: Record<Phase,string> = {
-  analysis: 'Define requirements and acceptance cases.', development: 'Propose the implementation or repair.',
+  analysis: 'Investigate the request and deliver an evidence-based analysis.', development: 'Propose the implementation or repair.',
   testing: 'Design test cases and expected outcomes.', documentation: 'Draft documentation based on observed outcomes.',
   review: 'Review the supplied facts.', apply_patch: 'Inspect and apply the proposed changes locally.',
   run_tests: 'Run the project build/tests locally and record command, exit code and results.',

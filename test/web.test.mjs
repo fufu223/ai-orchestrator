@@ -63,7 +63,7 @@ async function fixture(t) {
     if (model.mode === 'error') { res.writeHead(503); return res.end('temporarily unavailable'); }
     res.setHeader('content-type', 'application/json');
     res.end(JSON.stringify({
-      choices: [{ message: { content: 'Mock result for the fixture.' } }],
+      choices: [{ message: { content: raw.includes('Perform the requested analysis') ? JSON.stringify({ outcome: 'analysis_complete', conclusion: 'Mock result for the fixture.', evidence_refs: [], hypotheses: [], open_questions: [] }) : 'Mock result for the fixture.' } }],
       usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 }
     }));
   });
@@ -195,6 +195,35 @@ test('a blocked unknown call and its safe diagnostic are visible without a retry
   assert.equal(analysis.calls[0].retryable, true);
   assert.equal(data.stats.unknown, 1);
   assert.equal(JSON.stringify(data).includes(roleKey), false);
+});
+
+test('monitor actions confirm an unknown attempt and show the same phase completed after retry', async t => {
+  const f = await fixture(t);
+  f.configure();
+  f.model.mode = 'error';
+  const task = f.submitTaskWith(f.submitInput());
+  await f.run();
+  const { server, call } = await f.web();
+  const path = `/api/tasks/${task.task_id}`;
+  const before = (await call(path)).body;
+  const call_id = before.blocker.call_id;
+  const post = (body, origin = server.url) => call(`${path}/actions`, {
+    method: 'POST', headers: { 'content-type': 'application/json', origin }, body: JSON.stringify(body)
+  });
+  assert.equal((await post({ action: 'retry_now', call_id })).status, 400);
+  assert.equal((await post({ action: 'retry_call', call_id, user_authorization: `RETRY ${call_id}` }, 'http://example.invalid')).status, 403);
+  assert.equal((await post({ action: 'retry_call', call_id, user_authorization: 'yes' })).status, 403);
+  assert.equal(f.model.requests.length, 1);
+  f.model.mode = 'ok';
+  assert.equal((await post({ action: 'retry_call', call_id, user_authorization: `RETRY ${call_id}` })).status, 200);
+  await f.run();
+  const after = (await call(path)).body;
+  assert.equal(after.task.status, 'done');
+  assert.equal(after.task.current_step, null);
+  assert.equal(after.task.steps_done, after.task.steps_total);
+  assert.equal(after.lifecycle[1].status, 'done');
+  assert.equal(after.lifecycle[1].calls[1].retry_of_call_id, call_id);
+  assert.equal(after.report.outcome, 'analysis_complete');
 });
 
 test('a failed local verification is reported with its exit code and command', async t => {
@@ -593,7 +622,7 @@ test('provider model discovery and probes use draft settings without storing cre
   assert.equal(requests.length, finalCount);
 });
 
-test('a version 4 database migrates to version 5 and backfills task creation time', async t => {
+test('a version 4 database migrates to version 6 and backfills task creation time and root', async t => {
   const root = mkdtempSync(join(tmpdir(), 'orchestrator-migrate-'));
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
   const home = join(root, 'home'); mkdirSync(home);
@@ -608,15 +637,23 @@ test('a version 4 database migrates to version 5 and backfills task creation tim
   db.prepare(`INSERT INTO calls(id,task_id,step_id,input_hash,role,endpoint,model,summary,original_input,status,owner,attempt_no,started)
     VALUES(?,?,?,?,'analysis','legacy','legacy-model','goal','{}','done',1,1,?)`)
     .run('33333333-3333-4333-8333-333333333333', taskId, stepId, 'hash', started);
-  db.exec('PRAGMA user_version=4; ALTER TABLE tasks DROP COLUMN created;');
+    db.exec(`DROP INDEX tasks_parent; DROP INDEX tasks_root; DROP INDEX automation_retry_queue;
+    ALTER TABLE tasks DROP COLUMN parent_task_id; ALTER TABLE tasks DROP COLUMN root_task_id;
+    ALTER TABLE tasks DROP COLUMN parent_step_id; ALTER TABLE tasks DROP COLUMN relation;
+    ALTER TABLE tasks DROP COLUMN orchestration_id; ALTER TABLE tasks DROP COLUMN result;
+    ALTER TABLE automation DROP COLUMN retry_count;
+    ALTER TABLE automation DROP COLUMN max_retries; ALTER TABLE automation DROP COLUMN next_retry_at;
+    ALTER TABLE automation DROP COLUMN retry_policy;
+    ALTER TABLE tasks DROP COLUMN created; PRAGMA user_version=4;`);
   db.close();
   const reopened = openStore(home);
   try {
     const version = reopened.prepare('PRAGMA user_version').get().user_version;
-    assert.equal(version, 5);
-    const row = reopened.prepare('SELECT created,title FROM tasks WHERE id=?').get(taskId);
+    assert.equal(version, 6);
+    const row = reopened.prepare('SELECT created,title,root_task_id FROM tasks WHERE id=?').get(taskId);
     assert.equal(row.created, started);
     assert.equal(row.title, 'Legacy task');
+    assert.equal(row.root_task_id, taskId);
     assert.equal(reopened.prepare('SELECT count(*) AS total FROM calls').get().total, 1);
   } finally {
     reopened.close();

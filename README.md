@@ -206,7 +206,11 @@ npm.cmd run worker
 
 ### 自动工作流
 
-`submit_task` 以幂等键提交任务，编排器先检查路由与分析模型，再调用 JEV 选择角色并将任务入队。Worker 领取任务后按角色阶段执行模型步骤与本地步骤，失败时最多自动修复并重测一次。配置缺失时任务暂停并返回 `configuration_required`，补齐后用 `resolve_task` 的 `resume` 继续；上游状态未知时需用户明确授权 `RETRY <call_id>`。
+`submit_task` 使用幂等键返回同一个任务 ID。JEV 选择角色后，Worker 执行分析和后续阶段。开发任务先完成分析，再应用补丁并执行配置的测试。分析模型可以请求有范围限制的只读取证，并引用证据编号提交结论。需要把仓库证据发送给模型时，在该角色的 `evidence_worktrees` 中配置工作树的绝对路径。
+
+提交子任务时，可以通过 `parent_task_id`、`parent_step_id` 和 `relation` 指明父任务、父阶段及关系。分析模型也可以委派一个独立的只读子任务。Worker 等待子任务完成，并把结论交回父阶段。监控页的主列表按根任务展示，任务详情可进入关联的子任务。
+
+可确认未处理的临时失败会按 `retry_policy` 退避重试，默认最多三次尝试。监控页支持提前重试。需要补配置时，补齐后可继续原任务。上游结果未知时，监控页会提示可能已经计费，确认后用 `RETRY <call_id>` 重发对应调用。
 
 ## MCP 工具
 
@@ -218,7 +222,7 @@ npm.cmd run worker
 | `delegate_model` | 调用已配置的角色模型，证据默认不外发 | 当前可用 |
 | `resume_task` | 读取任务事实、事件、模型意见、未知调用、待办和工作树漂移 | 当前可用 |
 | `submit_task` | 提交自动任务并返回任务号与当前状态 | 当前可用 |
-| `resolve_task` | 补齐配置后恢复任务，或授权一次指定调用的重试 | 当前可用 |
+| `resolve_task` | 补齐配置后恢复任务，授权未知调用 `RETRY <call_id>`，或对安全临时失败执行 `retry_now` | 当前可用 |
 
 ## 验证与回归
 
@@ -228,7 +232,7 @@ npm.cmd run worker
 | 验收测试 | `npm.cmd test` |
 | Docker 用例 | `$env:AI_ORCHESTRATOR_TEST_DOCKER='<docker.exe 绝对路径>'; npm.cmd test` |
 
-`npm.cmd test` 先编译 TypeScript，再用独立 MCP 子进程、临时 Git 工作树、临时任务库和模拟 HTTP 端点验证幂等、进程竞争、断线恢复、敏感信息拦截与工作流推进；Web 监控测试覆盖 STDIO 与嵌入服务共存、真实任务时间线、未知调用、失败验证、实时更新、并发读写、重启持久化与 v4→v5 迁移。Docker 用例需要本机可用的 Docker CLI 与镜像，未配置时跳过。真实供应商的模型质量、权限与用量由单独的真实调用验收。
+`npm.cmd test` 先编译 TypeScript，再用独立 MCP 子进程、临时 Git 工作树、临时任务库和模拟 HTTP 端点验证幂等、进程竞争、断线恢复、敏感信息拦截与工作流推进；Web 监控测试覆盖 STDIO 与嵌入服务共存、真实任务时间线、未知调用、失败验证、实时更新、并发读写、重启持久化与 v4→v6 迁移。Docker 用例需要本机可用的 Docker CLI 与镜像，未配置时跳过。真实供应商的模型质量、权限与用量由单独的真实调用验收。
 
 ## 设计与协作
 

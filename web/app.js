@@ -10,8 +10,8 @@ const PHASE_LABELS = {
   testing: '测试设计', run_tests: '本地测试', documentation: '文档编写', write_docs: '文档写入', review: '代码审查'
 };
 const ROLE_LABELS = { router: 'JEV', analysis: '分析', development: '开发', testing: '测试', documentation: '文档', review: '审查' };
-const STATUS_LABELS = { queued: '排队中', running: '执行中', blocked: '阻塞', failed: '失败', done: '已完成', open: '进行中', waiting: '等待中' };
-const CATEGORY_LABELS = { verified: '已验证', observation: '观察', decision: '决策', open_question: '待确认', retry_authorized: '重试授权', user_approval: '用户授权' };
+const STATUS_LABELS = { queued: '排队中', running: '执行中', blocked: '阻塞', failed: '失败', done: '已完成', open: '进行中', waiting: '等待中', retry_waiting: '等待重试', waiting_on_child: '等待子任务' };
+const CATEGORY_LABELS = { verified: '已验证', observation: '观察', decision: '决策', open_question: '待确认', retry_authorized: '重试授权', user_approval: '用户授权', retry_scheduled: '已安排重试', analysis_evidence: '分析取证', analysis_result: '分析结论' };
 const MODE_LABELS = { workspace_write: '自动 · 可写工作树', read_only: '自动 · 只读' };
 
 const state = {
@@ -112,7 +112,7 @@ function taskItem(task) {
   return `<div class="task-list-row" role="listitem"><a class="task is-${esc(task.status)} ${selected ? 'is-selected' : ''}" href="${taskHref(task.id)}" ${selected ? 'aria-current="page"' : ''}>
     <span class="dashboard-task-dot" aria-hidden="true"></span>
     <div class="dashboard-task-content"><div class="dashboard-task-title"><span class="task-title" title="${esc(task.title)}">${esc(task.title)}</span><span class="task-age" title="${esc(formatFull(task.updated))}">${esc(relative(task.updated))}</span></div>
-      <div class="task-meta">${pill(task.status)}<span>${task.steps_done} / ${task.steps_total}</span></div>
+      <div class="task-meta">${pill(task.status)}<span>${task.steps_done} / ${task.steps_total}</span>${task.children_count ? `<span class="task-child-count">${task.children_count} 个子任务</span>` : ''}</div>
       <div class="dashboard-task-model" title="${esc(route)}">${esc(route)}</div>
     </div>
   </a></div>`;
@@ -230,19 +230,53 @@ function dashboardHeading(icon, label, extra = '') {
   return `<div class="dashboard-card-head"><h2><span class="dashboard-icon" aria-hidden="true">${icon}</span>${label}</h2>${extra}</div>`;
 }
 
+function taskActionHtml(d) {
+  const actions = d.actions;
+  const blocker = actions?.blocker ?? d.blocker;
+  let action = null;
+  if (blocker?.code === 'unknown_call' && blocker.retryable && blocker.call_id) action = { type: 'retry_call', callId: blocker.call_id };
+  else if (['transient_retry', 'transient_retry_exhausted'].includes(blocker?.code) && blocker.call_id) action = { type: 'retry_now', callId: blocker.call_id };
+  else if (actions?.status === 'blocked' && ['configuration_required', 'runner_required', 'worktree_changed', 'evidence_denied'].includes(blocker?.code)) action = { type: 'resume' };
+  if (!action) return '';
+  const label = action.type === 'resume' ? '继续任务' : action.type === 'retry_now' ? '立即重试' : '确认后重试';
+  return `<button type="button" class="dashboard-action" data-task-action="${esc(action.type)}" data-call-id="${esc(action.callId ?? '')}">${label}</button>`;
+}
+
+function graphLinksHtml(d) {
+  const relation = d.relation ?? d.task;
+  const children = d.children ?? [];
+  const parent = relation?.parent_task_id;
+  const links = [];
+  if (parent) links.push(`<a href="${taskHref(parent)}">父任务 ${esc(parent)}</a>`);
+  for (const child of children) {
+    const id = child.task_id ?? child.id;
+    if (id) links.push(`<a href="${taskHref(id)}">${esc(child.title || id)} · ${esc(statusLabel(child.status))}</a>`);
+  }
+  const blockerChild = d.actions?.blocker?.child_task_id;
+  if (blockerChild && !links.some(link => link.includes(esc(blockerChild)))) links.push(`<a href="${taskHref(blockerChild)}">正在等待的子任务 ${esc(blockerChild)}</a>`);
+  return links.length ? `<nav class="dashboard-task-links" aria-label="关联任务">${links.join('')}</nav>` : '';
+}
+
+function reportHtml(d) {
+  if (d.report === null || d.report === undefined) return '';
+  const report = typeof d.report === 'string' ? d.report : JSON.stringify(d.report, null, 2);
+  return `<section class="dashboard-card dashboard-report">${dashboardHeading('✓', '任务结果')}<pre class="block">${esc(report)}</pre></section>`;
+}
+
 function dashboardHero(d) {
   const { task, worker } = d;
   const current = task.current_step;
   const active = task.status === 'running';
   const percent = task.steps_total ? Math.round(task.steps_done / task.steps_total * 100) : 0;
   const start = worker.claimed_at ?? task.created;
-  const phase = current ? stepTitle(current.phase, current.description) : '等待开始';
+  const phase = current ? stepTitle(current.phase, current.description) : task.status === 'done' ? '已完成' : task.status === 'failed' ? '已失败' : task.status === 'blocked' ? '任务阻塞' : '等待开始';
   return `<section class="dashboard-card dashboard-hero">
     <div class="dashboard-hero-title"><span class="dashboard-emblem" aria-hidden="true">✦</span><div class="dashboard-title-text">
       <h1 title="${esc(task.title)}">${esc(task.title)}</h1><div class="dashboard-task-id"><span>任务 ID</span><code>${esc(task.id)}</code><button type="button" class="dashboard-copy" data-copy="${esc(task.id)}" title="复制任务号" aria-label="复制任务号">▢</button></div>
     </div><div class="dashboard-title-actions">
       <button type="button" class="dashboard-context-button" data-task-panel="request" aria-controls="dashboard-request" aria-expanded="${state.expanded.has('section:request')}">任务请求</button>
-      ${d.blocker ? `<button type="button" class="dashboard-status-button" data-task-panel="blocker" aria-controls="dashboard-blocker" aria-expanded="${state.expanded.has('section:blocker')}" aria-label="查看任务阻塞原因">${pill(task.status)}</button>` : pill(task.status)}
+      ${taskActionHtml(d)}
+      ${d.task.status === 'blocked' ? `<button type="button" class="dashboard-status-button" data-task-panel="blocker" aria-controls="dashboard-blocker" aria-expanded="${state.expanded.has('section:blocker')}" aria-label="查看任务阻塞原因">${pill(task.status)}</button>` : pill(task.status)}
     </div></div>
     <div class="dashboard-hero-metrics">
       <div class="dashboard-metric dashboard-progress"><span>执行进度</span><div><strong>${task.steps_done} / ${task.steps_total}</strong><progress max="100" value="${percent}" aria-label="执行进度 ${percent}%"></progress></div><small>${percent}%</small></div>
@@ -253,6 +287,9 @@ function dashboardHero(d) {
     <section class="dashboard-context" id="dashboard-request" aria-label="任务请求" ${state.expanded.has('section:request') ? '' : 'hidden'}>
       <div class="dashboard-context-meta"><span>发起于 ${esc(formatFull(task.created))}</span>${task.mode ? `<span>${esc(MODE_LABELS[task.mode])}</span>` : ''}</div>${goalHtml(d)}
     </section>
+    ${graphLinksHtml(d)}
+    ${d.actions?.next_retry_at ? `<p class="dashboard-retry-time">下次重试 <time datetime="${esc(new Date(d.actions.next_retry_at).toISOString())}">${esc(formatFull(d.actions.next_retry_at))}</time></p>` : ''}
+    <p class="dashboard-action-feedback" role="status" ${state.taskActionFeedback?.id === task.id ? '' : 'hidden'}>${esc(state.taskActionFeedback?.id === task.id ? state.taskActionFeedback.message : '')}</p>
     ${d.blocker ? `<section class="dashboard-context" id="dashboard-blocker" aria-label="阻塞原因" ${state.expanded.has('section:blocker') ? '' : 'hidden'}>${blockerHtml(d.blocker)}</section>` : ''}
   </section>`;
 }
@@ -355,6 +392,7 @@ function renderDetail(resetScroll = false) {
     detailEl.innerHTML = `<div class="detail-inner dashboard-detail-inner">
       ${warning}${dashboardHero(d)}
       <div class="dashboard-columns dashboard-main">${dashboardLifecycle(d)}${dashboardDecision(d)}</div>
+      ${reportHtml(d)}
       <div class="dashboard-columns dashboard-bottom">${dashboardWorker(d)}${dashboardEvents(d)}</div>
     </div>`;
     document.title = `${d.task.title} · AI Orchestrator`;
@@ -363,7 +401,35 @@ function renderDetail(resetScroll = false) {
   attachDetailEvents();
 }
 
+async function runTaskAction(button) {
+  const id = state.selectedId;
+  if (!id || state.taskActionPending) return;
+  const action = button.dataset.taskAction;
+  const call_id = button.dataset.callId;
+  const body = call_id ? { action, call_id } : { action };
+  if (action === 'retry_call') {
+    if (!window.confirm(`调用 ${call_id} 的上游结果未知，可能已经计费。确认重新发送此调用？`)) return;
+    body.user_authorization = `RETRY ${call_id}`;
+  }
+  state.taskActionPending = id;
+  button.disabled = true;
+  try {
+    await api(`/api/tasks/${encodeURIComponent(id)}/actions`, { method: 'POST', body: JSON.stringify(body) });
+    state.taskActionFeedback = { id, message: '已提交任务操作。' };
+  } catch (error) {
+    state.taskActionFeedback = { id, message: requestMessage(error) };
+  } finally {
+    state.taskActionPending = null;
+    if (state.selectedId === id && state.route === 'tasks') {
+      renderDetail();
+      if (detailRequest?.id === id) detailRequest = null;
+      void Promise.all([loadDetail(id), loadTasks()]);
+    }
+  }
+}
+
 function attachDetailEvents() {
+  $('[data-task-action]', detailEl)?.addEventListener('click', event => void runTaskAction(event.currentTarget));
   $('#retry-detail')?.addEventListener('click', () => void loadDetail(state.selectedId));
   detailEl.querySelectorAll('[data-task-panel]').forEach(button => {
     button.addEventListener('click', () => {
@@ -1076,7 +1142,7 @@ async function loadDetail(id) {
 }
 
 async function loadTasks() {
-  const params = new URLSearchParams({ status: state.filter, q: state.q, limit: '100' });
+  const params = new URLSearchParams({ status: state.filter, q: state.q, limit: '100', roots: '1' });
   const key = params.toString();
   if (listRequest?.key === key) return;
   const request = { key };
