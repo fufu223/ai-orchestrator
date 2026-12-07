@@ -9,10 +9,22 @@ const PHASE_LABELS = {
   router: '任务决策', analysis: '任务分析', development: '代码开发', apply_patch: '应用补丁',
   testing: '测试设计', run_tests: '本地测试', documentation: '文档编写', write_docs: '文档写入', review: '代码审查'
 };
+const PHASE_DESCRIPTIONS = {
+  router: '选择任务所需的角色', analysis: '调查请求并给出结论', development: '提出实现方案或修复补丁',
+  apply_patch: '检查并应用补丁', testing: '设计测试与预期结果', run_tests: '运行验证命令并记录结果',
+  documentation: '根据执行结果起草文档', write_docs: '检查并在本地写入文档', review: '审查改动和验证记录'
+};
 const ROLE_LABELS = { router: 'JEV', analysis: '分析', development: '开发', testing: '测试', documentation: '文档', review: '审查' };
-const STATUS_LABELS = { queued: '排队中', running: '执行中', blocked: '阻塞', failed: '失败', done: '已完成', open: '进行中', waiting: '等待中', retry_waiting: '等待重试', waiting_on_child: '等待子任务' };
+const STATUS_LABELS = { queued: '排队中', running: '执行中', blocked: '阻塞', failed: '失败', done: '已完成', open: '进行中', waiting: '等待中', retry_waiting: '等待重试', waiting_on_child: '等待子任务', unknown: '结果未知' };
 const CATEGORY_LABELS = { verified: '已验证', observation: '观察', decision: '决策', open_question: '待确认', retry_authorized: '重试授权', user_approval: '用户授权', retry_scheduled: '已安排重试', analysis_evidence: '分析取证', analysis_result: '分析结论' };
 const MODE_LABELS = { workspace_write: '自动 · 可写工作树', read_only: '自动 · 只读' };
+
+const ICON_COPY = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
+const ICON_WARN = '<svg class="banner-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 9v4m0 4h.01M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/></svg>';
+const ICON_CHECK = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m8.5 12.5 2.5 2.5 4.5-5"/></svg>';
+const ICON_MOON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79Z"/></svg>';
+const ICON_SUN = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></svg>';
+const ICON_CHEVRON = '<svg class="environment-command-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>';
 
 const state = {
   tasks: [], counts: {}, filter: 'all', q: '',
@@ -39,6 +51,8 @@ const refreshEl = $('#refresh-now');
 const healthView = $('#health-view');
 const tasksView = $('#tasks-view');
 const settingsView = $('#settings-view');
+const environmentView = $('#environment-view');
+const environment = { data: null, error: null, busy: false, request: null, lastSync: null, feedback: '' };
 const healthServiceEl = $('#health-service');
 const healthCountsEl = $('#health-counts');
 const healthExceptionsEl = $('#health-exceptions');
@@ -57,11 +71,84 @@ const providerForm = $('#provider-form');
 const providerModelsEl = $('#provider-models');
 const providerFeedbackEl = $('#provider-feedback');
 const providerConflictEl = $('#provider-refresh-draft');
+const toastRegion = $('#toast-region');
+const confirmDialog = $('#confirm-dialog');
+const confirmForm = $('#confirm-form');
 
 const ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 const esc = value => String(value ?? '').replace(/[&<>"']/g, ch => ESC[ch]);
 const fullTime = new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
 const shortTime = new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
+
+function showToast(message, kind = 'info') {
+  if (!toastRegion || !message) return;
+  while (toastRegion.children.length >= 3) toastRegion.firstElementChild.remove();
+  const item = document.createElement('div');
+  item.className = `toast is-${kind}`;
+  item.setAttribute('role', 'status');
+  item.innerHTML = `<span class="toast-dot" aria-hidden="true"></span><span class="toast-msg">${esc(message)}</span><button type="button" class="toast-close" aria-label="关闭提示">×</button>`;
+  const remove = () => { if (item.isConnected) item.remove(); };
+  $('.toast-close', item).addEventListener('click', remove);
+  toastRegion.append(item);
+  setTimeout(remove, 3500);
+}
+
+let activeConfirmResolve = null;
+function openConfirmDialog({ title, message, submitLabel = '确认', verifyCallId = null }) {
+  if (activeConfirmResolve) activeConfirmResolve(false);
+  return new Promise(resolve => {
+    activeConfirmResolve = value => {
+      activeConfirmResolve = null;
+      resolve(value);
+    };
+    $('#confirm-dialog-title').textContent = title;
+    $('#confirm-dialog-message').textContent = message;
+    const submitBtn = $('#confirm-submit');
+    submitBtn.textContent = submitLabel;
+    const verifyBlock = $('#confirm-verify-block');
+    const verifyInput = $('#confirm-verify-input');
+    const verifyHint = $('#confirm-verify-hint');
+    if (verifyCallId) {
+      const expected = ['RETRY', verifyCallId].join(' ');
+      verifyBlock.hidden = false;
+      $('#confirm-call-id').textContent = verifyCallId;
+      verifyInput.value = '';
+      verifyHint.textContent = '需完整输入才可继续';
+      submitBtn.disabled = true;
+      verifyInput.oninput = () => {
+        const matched = verifyInput.value.trim() === expected;
+        submitBtn.disabled = !matched;
+        verifyHint.textContent = matched ? '授权指令已核对' : '需完整输入才可继续';
+      };
+      $('#confirm-copy-call').onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(verifyCallId);
+          showToast('已复制调用编号。', 'success');
+        } catch {
+          showToast('复制失败，请手动选中编号。', 'error');
+        }
+      };
+    } else {
+      verifyBlock.hidden = true;
+      verifyInput.oninput = null;
+      submitBtn.disabled = false;
+    }
+    const finish = result => {
+      if (confirmDialog.open) confirmDialog.close();
+      activeConfirmResolve?.(result);
+    };
+    confirmForm.onsubmit = event => {
+      event.preventDefault();
+      if (!submitBtn.disabled) finish(true);
+    };
+    $('#confirm-cancel').onclick = () => finish(false);
+    $('#confirm-close').onclick = () => finish(false);
+    confirmDialog.oncancel = () => { activeConfirmResolve?.(false); };
+    confirmDialog.showModal();
+    if (verifyCallId) verifyInput.focus();
+    else submitBtn.focus();
+  });
+}
 
 function formatFull(value) { return value ? fullTime.format(new Date(value)) : '—'; }
 function formatShort(value) { return value ? shortTime.format(new Date(value)) : '—'; }
@@ -76,9 +163,9 @@ function relative(value) {
 }
 function duration(ms) {
   if (ms === null || ms === undefined) return '—';
-  if (ms < 1000) return `${ms} ms`;
-  if (ms < 60000) return `${(ms / 1000).toFixed(1)} s`;
-  return `${Math.floor(ms / 60000)}m ${Math.round((ms % 60000) / 1000)}s`;
+  if (ms < 1000) return `${ms} 毫秒`;
+  if (ms < 60000) return `${(ms / 1000).toFixed(1)} 秒`;
+  return `${Math.floor(ms / 60000)} 分 ${Math.floor((ms % 60000) / 1000)} 秒`;
 }
 function statusLabel(status) { return STATUS_LABELS[status] ?? status ?? '—'; }
 function phaseLabel(phase) { return PHASE_LABELS[phase] ?? (phase || '手动步骤'); }
@@ -86,6 +173,21 @@ function stepTitle(phase, description) {
   if (phase) return phaseLabel(phase);
   const text = String(description ?? '').trim();
   return text ? (text.length > 42 ? `${text.slice(0, 42)}…` : text) : '手动步骤';
+}
+function stepDescription(phase, description) {
+  if (!description) return '';
+  const systemDescriptions = {
+    'Select roles with Jev': '选择任务所需的角色',
+    'Define requirements and acceptance cases.': '整理需求和验收条件',
+    'Propose the implementation or repair.': '提出实现方案或修复补丁',
+    'Inspect and apply the proposed changes locally.': '检查并应用补丁',
+    'Design test cases and expected outcomes.': '设计测试与预期结果',
+    'Run the project build/tests locally and record command, exit code and results.': '运行本地构建和测试，并记录命令、退出码及结果',
+    'Draft documentation based on observed outcomes.': '根据已观察到的结果起草文档',
+    'Review and write the documentation locally.': '检查并在本地写入文档',
+    'Review the supplied facts.': '审查已提供的事实'
+  };
+  return systemDescriptions[description] ?? PHASE_DESCRIPTIONS[phase] ?? description;
 }
 function roleLabel(role) { return ROLE_LABELS[role] ?? (role || ''); }
 function pill(status, extra = '') { return `<span class="pill is-${esc(status)} ${extra}">${esc(statusLabel(status))}</span>`; }
@@ -111,9 +213,16 @@ function taskItem(task) {
   const selected = state.selectedId === task.id;
   return `<div class="task-list-row" role="listitem"><a class="task is-${esc(task.status)} ${selected ? 'is-selected' : ''}" href="${taskHref(task.id)}" ${selected ? 'aria-current="page"' : ''}>
     <span class="dashboard-task-dot" aria-hidden="true"></span>
-    <div class="dashboard-task-content"><div class="dashboard-task-title"><span class="task-title" title="${esc(task.title)}">${esc(task.title)}</span><span class="task-age" title="${esc(formatFull(task.updated))}">${esc(relative(task.updated))}</span></div>
-      <div class="task-meta">${pill(task.status)}<span>${task.steps_done} / ${task.steps_total}</span>${task.children_count ? `<span class="task-child-count">${task.children_count} 个子任务</span>` : ''}</div>
-      <div class="dashboard-task-model" title="${esc(route)}">${esc(route)}</div>
+    <div class="dashboard-task-content">
+      <div class="dashboard-task-title">
+        <span class="task-title" title="${esc(task.title)}">${esc(task.title)}</span>
+        ${pill(task.status)}
+      </div>
+      <div class="task-meta">
+        <span class="task-meta-left"><span class="mono">${task.steps_done} / ${task.steps_total}</span><span>·</span><span class="dashboard-task-model" title="${esc(route)}">${esc(route)}</span></span>
+        <span class="task-age" title="${esc(formatFull(task.updated))}">${esc(relative(task.updated))}</span>
+      </div>
+      ${task.children_count ? `<div class="task-child-count">${task.children_count} 个子任务</div>` : ''}
     </div>
   </a></div>`;
 }
@@ -156,39 +265,107 @@ function goalHtml(d) {
   if (task.acceptance_criteria?.length) {
     lists.push(`<div><h3>验收条件</h3><ul>${task.acceptance_criteria.map(item => `<li>${esc(item)}</li>`).join('')}</ul></div>`);
   }
-  return `<section class="panel goal">
+  return `<div class="goal">
     <p>${esc(task.goal)}</p>
     ${lists.length ? `<div class="goal-lists">${lists.join('')}</div>` : ''}
-  </section>`;
+  </div>`;
 }
 
-function blockerHtml(blocker) {
-  if (!blocker) return '';
-  const soft = blocker.code === 'configuration_required' || blocker.code === 'runner_required' || blocker.code === 'worktree_changed';
-  const issues = blocker.issues?.length
-    ? `<ul class="issue-list">${blocker.issues.map(issue => `<li><code>${esc(issue.field || issue.path)}</code> ${esc(issue.message)}</li>`).join('')}</ul>`
+const TASK_PROBLEMS = {
+  configuration_required: ['任务所需模型的配置不完整。', '补齐下方配置项后，继续原任务。'],
+  runner_required: ['工作树尚未配置可运行的本地验证命令。', '配置验证命令后，继续原任务。'],
+  worktree_changed: ['当前 Git 分支或提交与任务启动时不一致。', '确认并恢复任务记录中的分支和提交后，继续原任务。'],
+  worktree_unavailable: ['无法读取任务记录中的 Git 工作树。', '检查工作树路径、Git 和仓库提交。'],
+  unknown_call: ['上游调用未返回可确认的结果，可能已经计费。', '核对上游状态后，在原任务上确认是否重试此调用。'],
+  transient_retry: ['上游服务暂时无法处理请求，任务已安排重试。', '等待下次重试，或在原任务上立即重试。'],
+  transient_retry_exhausted: ['自动重试已停用或达到次数上限。', '确认上游服务恢复后，可在原任务上立即重试。'],
+  upstream_error: ['模型供应商未返回可用响应，记录不足以确定具体原因。', '核对供应商端点、密钥和服务状态。'],
+  router_unusable_response: ['路由服务未返回可用响应，无法完成角色选择。', '核对路由服务的端点、密钥和网络连接。'],
+  router_http_error: ['路由服务返回了错误状态。', '根据响应状态检查服务。'],
+  router_invalid_response: ['路由服务的响应缺少必需数据或格式不符合要求。', '核对路由接口和响应格式。'],
+  analysis_result_invalid: ['分析模型返回的数据格式不符合要求。', '检查该阶段的执行结果，再在原任务记录上处理。'],
+  analysis_blocked: ['分析模型无法完成调查。', '检查该阶段的执行结果及需要补充的资料。'],
+  analysis_evidence_budget: ['分析已用完取证次数，仍未得出结论。', '检查已收集的证据和尚未解决的问题。'],
+  analysis_child_budget: ['任务已达到模型可创建的子任务数上限。', '查看原任务下已有的子任务结果。'],
+  evidence_denied: ['项目证据未获准发送给该角色模型。', '检查工作树和角色的证据访问配置后，继续原任务。'],
+  analysis_evidence_denied: ['分析请求的文件不在允许的取证范围内。', '检查该阶段的证据请求。'],
+  invalid_patch: ['开发模型返回的内容不是可应用的 Git 统一差异补丁。', '在原任务关联的检出目录中接手修复。'],
+  patch_rejected: ['Git 无法在任务检出目录应用生成的补丁。', '在原任务关联的检出目录核对补丁和目标文件。'],
+  tests_failed: ['本地验证命令以非零退出码结束。', '查看测试阶段的命令、退出码和输出。'],
+  runner_start_failed: ['本地验证命令无法启动。', '检查可执行文件路径和运行环境。'],
+  runner_interrupted: ['本地验证被中断，没有返回退出码。', '检查本地运行环境和阶段记录。'],
+  runner_path: ['验证目录路径含运行器无法处理的字符。', '检查任务检出目录路径。'],
+  checkout_failed: ['无法从任务记录的提交创建隔离检出目录。', '检查该提交与本地检出目录权限。'],
+  checkout_path: ['编排器数据目录位于源工作树内，无法创建隔离检出目录。', '将编排器数据目录设在源工作树之外。'],
+  local_execution_interrupted: ['执行器在本地阶段结束前退出。', '检查原任务的检出目录和已执行的步骤。'],
+  worker_error: ['执行器异常退出，当前记录没有更具体的原因。', '检查执行器日志和任务检出目录。'],
+  child_blocked: ['此任务依赖的子任务已失败或阻塞。', '打开关联子任务查看原因。'],
+  waiting_on_child: ['正在等待必需的子任务完成。', '可打开关联子任务查看进度。']
+};
+
+function taskProblem(value) {
+  if (value?.code === 'analysis_result_invalid' && value.message === 'Invalid evidence search path in analysis result.') {
+    return ['分析模型返回了不符合要求的取证搜索路径。', '查看任务分析阶段的取证请求。'];
+  }
+  const description = TASK_PROBLEMS[value?.code];
+  if (value?.code === 'analysis_blocked' && /[\u3400-\u9fff]/u.test(value.message ?? '')) {
+    return [value.message, description[1]];
+  }
+  return description ?? ['任务记录未提供可识别的失败原因。', '检查原任务的阶段和执行器日志。'];
+}
+
+function diagnosticText(diagnostic) {
+  const status = diagnostic.http_status;
+  const known = { 401: '供应商拒绝鉴权，请检查密钥。', 403: '供应商拒绝访问，请检查账号权限。',
+    408: '供应商返回请求超时。', 429: '供应商限制了请求频率或额度。', 503: '供应商服务暂不可用。' };
+  return `${known[status] ?? taskProblem(diagnostic)[0]}${status ? `（HTTP ${status}）` : ''}`;
+}
+
+function issueText(issue) {
+  const field = issue.field ?? '';
+  if (field.endsWith('.api_key') || field === 'router.key_env') return '缺少密钥，请在设置中补齐。';
+  if (field.endsWith('.test')) return '请配置容器测试命令。';
+  if (field.endsWith('.check')) return '请配置本地验证命令。';
+  return '请检查此项的配置是否完整且格式正确。';
+}
+
+function blockerHtml(d) {
+  const { task } = d;
+  const blocker = d.blocker ?? d.actions?.blocker;
+  const failed = task.status === 'failed';
+  const [reason, next] = taskProblem(blocker);
+  const call = blocker?.call_id ? d.calls.find(item => item.call_id === blocker.call_id) : null;
+  const localFailure = d.lifecycle.findLast(node => node.events.some(event => event.execution && event.execution.exit_code !== 0));
+  const step = (call && d.lifecycle.find(node => node.calls.some(item => item.call_id === call.call_id)))
+    || (blocker?.code === 'tests_failed' && localFailure) || task.current_step || (failed && d.lifecycle.findLast(node => node.status !== 'done'));
+  const exitCode = blocker?.code === 'tests_failed'
+    ? localFailure?.events.findLast(event => event.execution && event.execution.exit_code !== 0)?.execution.exit_code : null;
+  const issues = blocker?.issues?.length
+    ? `<ul class="issue-list">${blocker.issues.map(issue => `<li><code>${esc(issue.field || issue.path)}</code> ${esc(issueText(issue))}</li>`).join('')}</ul>`
     : '';
-  return `<div class="banner ${soft ? 'banner-soft' : ''}">
-    <svg class="banner-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 8v5M12 16.5v.5"/><path d="M10.3 4.3 3.6 16a2 2 0 0 0 1.7 3h13.4a2 2 0 0 0 1.7-3L13.7 4.3a2 2 0 0 0-3.4 0Z"/></svg>
+  return `<div class="banner ${failed ? '' : 'banner-soft'}">
+    ${ICON_WARN}
     <div>
-      <h3>任务阻塞 <code>${esc(blocker.code)}</code></h3>
-      <p>${esc(blocker.message)}</p>
+      <h3>${failed ? '失败原因' : task.status === 'retry_waiting' ? '重试原因' : task.status === 'waiting_on_child' ? '等待原因' : '阻塞原因'}</h3>
+      ${step ? `<p>阶段：${esc(stepTitle(step.phase, step.description))}</p>` : ''}
+      <p>${esc(reason)}${exitCode == null ? '' : `（退出码 ${esc(exitCode)}）`}</p>
+      ${call?.diagnostic ? `<p>${esc(diagnosticText(call.diagnostic))}${call.elapsed_ms == null ? '' : ` 耗时 ${esc(duration(call.elapsed_ms))}。`}</p>` : ''}
       ${issues}
-      ${blocker.command ? `<p>处理命令：<code>${esc(blocker.command)}</code></p>` : ''}
-      ${blocker.call_id ? `<p>调用 <code>${esc(blocker.call_id)}</code> 状态未知，需要用户明确授权 <code>RETRY ${esc(blocker.call_id)}</code> 后才可重试。</p>` : ''}
+      <p>${esc(next)}</p>
+      ${blocker?.command ? `<p>处理命令：<code>${esc(blocker.command)}</code></p>` : ''}
     </div>
   </div>`;
 }
 
 function callHtml(call) {
   const diag = call.diagnostic
-    ? `<div class="diag"><span class="diag-code">${esc(call.diagnostic.code)}${call.diagnostic.http_status ? ` · HTTP ${call.diagnostic.http_status}` : ''}</span>${esc(call.diagnostic.message)}</div>`
+    ? `<div class="diag">${esc(diagnosticText(call.diagnostic))}</div>`
     : '';
   const result = call.result
     ? `<details><summary>执行结果摘要</summary><pre class="block">${esc(call.result)}</pre></details>`
     : '';
   return `<div class="call">
-    <div class="call-head">${pill(call.status)}<span class="call-role">${esc(roleLabel(call.role) === call.role ? call.role : `${roleLabel(call.role)} · ${call.role}`)}</span>
+    <div class="call-head">${pill(call.status)}<span class="call-role">${esc(roleLabel(call.role))}</span>
       <span class="tag">第 ${call.attempt_no} 次</span>
       <span class="call-model">${esc(call.provider)} / ${esc(call.model)}</span></div>
     <div class="call-meta"><span>${esc(formatFull(call.started))}</span><span>${esc(duration(call.elapsed_ms))}</span>${tokens(call.usage) ? `<span>${esc(tokens(call.usage))}</span>` : ''}${call.retry_of_call_id ? '<span>重试调用</span>' : ''}</div>
@@ -270,19 +447,27 @@ function dashboardHero(d) {
   const percent = task.steps_total ? Math.round(task.steps_done / task.steps_total * 100) : 0;
   const start = worker.claimed_at ?? task.created;
   const phase = current ? stepTitle(current.phase, current.description) : task.status === 'done' ? '已完成' : task.status === 'failed' ? '已失败' : task.status === 'blocked' ? '任务阻塞' : '等待开始';
+  const modelText = [task.provider, task.model].filter(Boolean).join(' / ') || (current?.kind === 'local' ? '本地环境' : '—');
   return `<section class="dashboard-card dashboard-hero">
-    <div class="dashboard-hero-title"><span class="dashboard-emblem" aria-hidden="true">✦</span><div class="dashboard-title-text">
-      <h1 title="${esc(task.title)}">${esc(task.title)}</h1><div class="dashboard-task-id"><span>任务 ID</span><code>${esc(task.id)}</code><button type="button" class="dashboard-copy" data-copy="${esc(task.id)}" title="复制任务号" aria-label="复制任务号">▢</button></div>
-    </div><div class="dashboard-title-actions">
-      <button type="button" class="dashboard-context-button" data-task-panel="request" aria-controls="dashboard-request" aria-expanded="${state.expanded.has('section:request')}">任务请求</button>
-      ${taskActionHtml(d)}
-      ${d.task.status === 'blocked' ? `<button type="button" class="dashboard-status-button" data-task-panel="blocker" aria-controls="dashboard-blocker" aria-expanded="${state.expanded.has('section:blocker')}" aria-label="查看任务阻塞原因">${pill(task.status)}</button>` : pill(task.status)}
-    </div></div>
+    <div class="dashboard-hero-title">
+      <div class="dashboard-title-text">
+        <h1 title="${esc(task.title)}">${esc(task.title)}</h1>
+        <div class="dashboard-task-id"><span>任务 ID</span><code>${esc(task.id)}</code><button type="button" class="dashboard-copy" data-copy="${esc(task.id)}" title="复制任务号" aria-label="复制任务号">${ICON_COPY}</button></div>
+      </div>
+      <div class="dashboard-title-actions">
+        <button type="button" class="dashboard-context-button" data-task-panel="request" aria-controls="dashboard-request" aria-expanded="${state.expanded.has('section:request')}">任务请求</button>
+        ${taskActionHtml(d)}
+        ${pill(task.status)}
+      </div>
+    </div>
     <div class="dashboard-hero-metrics">
-      <div class="dashboard-metric dashboard-progress"><span>执行进度</span><div><strong>${task.steps_done} / ${task.steps_total}</strong><progress max="100" value="${percent}" aria-label="执行进度 ${percent}%"></progress></div><small>${percent}%</small></div>
-      <div class="dashboard-metric"><span>当前阶段</span><div class="dashboard-metric-main"><i class="dashboard-metric-icon dashboard-phase-icon" aria-hidden="true"></i><div><strong title="${esc(phase)}">${esc(phase)}</strong></div></div></div>
-      <div class="dashboard-metric"><span>当前模型</span><div class="dashboard-metric-main"><i class="dashboard-metric-icon dashboard-model-icon" aria-hidden="true">✺</i><div><strong title="${esc(task.model ?? '')}">${esc(task.model ?? (current?.kind === 'local' ? '本地环境' : '—'))}</strong>${task.provider ? `<small>${esc(task.provider)}</small>` : ''}</div></div></div>
-      <div class="dashboard-metric"><span>已运行时长</span><div class="dashboard-metric-main"><i class="dashboard-metric-icon dashboard-clock" aria-hidden="true"></i><strong ${active && start ? `data-elapsed-start="${start}"` : ''}>${elapsedClock(start, active ? state.now : task.updated)}</strong></div></div>
+      <div class="dashboard-metric">
+        <span>执行进度</span>
+        <div class="dashboard-progress-row"><strong>${task.steps_done} / ${task.steps_total}</strong><progress max="100" value="${percent}" aria-label="执行进度 ${percent}%"></progress></div>
+      </div>
+      <div class="dashboard-metric"><span>当前阶段</span><strong title="${esc(phase)}">${esc(phase)}</strong></div>
+      <div class="dashboard-metric"><span>当前模型</span><strong class="mono" title="${esc(modelText)}">${esc(modelText)}</strong></div>
+      <div class="dashboard-metric"><span>已运行时长</span><strong class="mono" ${active && start ? `data-elapsed-start="${start}"` : ''}>${elapsedClock(start, active ? state.now : task.updated)}</strong></div>
     </div>
     <section class="dashboard-context" id="dashboard-request" aria-label="任务请求" ${state.expanded.has('section:request') ? '' : 'hidden'}>
       <div class="dashboard-context-meta"><span>发起于 ${esc(formatFull(task.created))}</span>${task.mode ? `<span>${esc(MODE_LABELS[task.mode])}</span>` : ''}</div>${goalHtml(d)}
@@ -290,24 +475,26 @@ function dashboardHero(d) {
     ${graphLinksHtml(d)}
     ${d.actions?.next_retry_at ? `<p class="dashboard-retry-time">下次重试 <time datetime="${esc(new Date(d.actions.next_retry_at).toISOString())}">${esc(formatFull(d.actions.next_retry_at))}</time></p>` : ''}
     <p class="dashboard-action-feedback" role="status" ${state.taskActionFeedback?.id === task.id ? '' : 'hidden'}>${esc(state.taskActionFeedback?.id === task.id ? state.taskActionFeedback.message : '')}</p>
-    ${d.blocker ? `<section class="dashboard-context" id="dashboard-blocker" aria-label="阻塞原因" ${state.expanded.has('section:blocker') ? '' : 'hidden'}>${blockerHtml(d.blocker)}</section>` : ''}
   </section>`;
 }
 
 function dashboardStage(node, focused) {
   const status = node.status;
   const phase = stepTitle(node.phase, node.description);
-  const description = node.description !== phase ? node.description : '';
+  const translated = stepDescription(node.phase, node.description);
+  const description = translated === phase ? '' : translated;
   const time = status === 'running' ? elapsedClock(node.started, state.now) : clockTime(node.ended ?? node.started);
   const details = [...node.calls.map(callHtml), ...node.events.map(eventHtml)].join('');
-  const icon = { done: '✓', running: '◔', failed: '!', blocked: '!' }[status] ?? '·';
+  const icon = { done: '✓', running: '●', failed: '!', blocked: '!' }[status] ?? '';
   return `<details class="dashboard-stage is-${esc(status)} ${focused ? 'is-current' : ''}" data-step="${esc(node.step_id)}" ${state.expanded.has(node.step_id) ? 'open' : ''}>
-    <summary class="dashboard-stage-row" aria-label="${esc(stepTitle(node.phase, node.description))} · ${esc(statusLabel(status))}">
-      <span class="dashboard-stage-dot" aria-hidden="true">${icon}</span><span class="dashboard-stage-index">${String(node.seq).padStart(2, '0')}</span>
-      <span class="dashboard-stage-content"><span class="dashboard-stage-title"><strong>${esc(node.phase === 'router' ? 'JEV 任务决策' : stepTitle(node.phase, node.description))}</strong>${roleBadge(node.role)}</span><span class="dashboard-stage-desc" title="${esc(description)}">${esc(description)}</span></span>
+    <summary class="dashboard-stage-row" aria-label="${esc(phase)} · ${esc(statusLabel(status))}">
+      <span class="dashboard-stage-dot" aria-hidden="true">${icon}</span>
+      <span class="dashboard-stage-index">${String(node.seq).padStart(2, '0')}</span>
+      <span class="dashboard-stage-content"><span class="dashboard-stage-title"><strong>${esc(node.phase === 'router' ? 'JEV 任务决策' : phase)}</strong>${roleBadge(node.role)}</span><span class="dashboard-stage-desc" title="${esc(description)}">${esc(description)}</span></span>
       <span class="dashboard-stage-status">${pill(status)}<time ${status === 'running' && node.started ? `data-elapsed-start="${node.started}"` : ''}>${time}</time></span>
+      <span class="dashboard-stage-chevron" aria-hidden="true">›</span>
     </summary>
-    <div class="dashboard-stage-detail">${node.error ? `<p class="dashboard-alert">${esc(node.error.message)}</p>` : ''}${details || '<p class="dashboard-muted">此阶段暂无调用或事件记录。</p>'}</div>
+    <div class="dashboard-stage-detail">${node.error && !node.calls.length ? `<p class="dashboard-alert">${esc(diagnosticText(node.error))}</p>` : ''}${details || '<p class="dashboard-muted">此阶段暂无调用或事件记录。</p>'}</div>
   </details>`;
 }
 
@@ -329,13 +516,13 @@ function dashboardDecision(d) {
   const result = decision ? '已决策' : mode === 'manual' ? '手动' : router ? statusLabel(router.status) : '等待决策';
   return `<section class="dashboard-card dashboard-decision">
     ${dashboardHeading('✦', 'JEV 决策', `<span class="dashboard-badge ${decision ? 'is-good' : ''}">${esc(result)}</span>`)}
-    ${router ? `<dl class="dashboard-decision-facts"><dt>决策模型</dt><dd>${esc([router.provider, router.model].filter(Boolean).join(' / '))}</dd><dt>决策耗时</dt><dd>${esc(duration(router.elapsed_ms))}</dd></dl>` : ''}
+    ${router ? `<dl class="dashboard-decision-facts"><dt>决策模型</dt><dd class="mono">${esc([router.provider, router.model].filter(Boolean).join(' / '))}</dd><dt>决策耗时</dt><dd class="mono">${esc(duration(router.elapsed_ms))}</dd></dl>` : ''}
     ${roles.length ? `<div class="dashboard-route-block"><h3>角色与模型路由</h3><ul class="dashboard-routes">${roles.map(role => {
       const step = d.lifecycle.find(node => node.role === role);
       const binding = bindings?.[role];
       const route = binding ? `${binding.provider} / ${binding.model}` : [step?.provider, step?.model].filter(Boolean).join(' / ') || (step?.kind === 'local' ? '本地 Runner' : '待分配');
       const score = decision?.scores?.[role];
-      return `<li><span class="dashboard-route-role">${esc(role)}</span><span class="dashboard-route-value" title="${esc(route)}">${esc(route)}</span>${Number.isFinite(score) ? `<span class="dashboard-route-score" title="角色评分" aria-label="角色评分 ${score.toFixed(2)}">${score.toFixed(2)}</span>` : ''}</li>`;
+      return `<li><span class="dashboard-route-role">${esc(roleLabel(role))}</span><span class="dashboard-route-value" title="${esc(route)}">${esc(route)}</span>${Number.isFinite(score) ? `<span class="dashboard-route-score" title="角色评分" aria-label="角色评分 ${score.toFixed(2)}">${score.toFixed(2)}</span>` : ''}</li>`;
     }).join('')}</ul></div>` : `<p class="dashboard-muted">${mode === 'manual' ? '此任务由手动工作流推进。' : '暂无角色与模型路由记录。'}</p>`}
     ${alternateScores.length ? `<details class="dashboard-inline-disclosure" data-section="scores" ${state.expanded.has('section:scores') ? 'open' : ''}><summary>其他角色评分</summary><dl class="dashboard-score-list">${alternateScores.map(([role, score]) => `<dt>${esc(roleLabel(role))}</dt><dd>${Number.isFinite(score) ? score.toFixed(2) : '—'}</dd>`).join('')}</dl></details>` : ''}
     ${decision?.adjustments?.length ? `<ul class="dashboard-adjustments" aria-label="决策调整">${decision.adjustments.map(item => `<li>${esc(item)}</li>`).join('')}</ul>` : ''}
@@ -344,7 +531,7 @@ function dashboardDecision(d) {
 
 function dashboardWorker(d) {
   const { task, worker } = d;
-  const status = worker.alive ? '进程在线' : worker.automatic ? '进程离线' : '手动执行';
+  const status = worker.alive ? '进程在线' : !worker.automatic ? '手动执行' : worker.owner ? '进程离线' : '尚未领取';
   const fields = [
     ['进程 ID', worker.owner],
     ['领取时间', worker.claimed_at ? formatFull(worker.claimed_at) : null],
@@ -378,19 +565,21 @@ function dashboardEvents(d) {
   </section>`;
 }
 
-
 function renderDetail(resetScroll = false) {
   const scroll = detailEl.scrollTop;
   if (!state.selectedId) { detailEl.innerHTML = emptyDetail(); return; }
   const error = state.detailError;
-  const warning = error ? `<div class="banner" role="status"><div><h3>${state.detail ? '任务详情刷新失败' : '无法读取任务详情'}</h3>
-    <p>${esc(error.status === 404 ? '找不到该任务。' : requestMessage(error))}</p><button class="ghost-button" type="button" id="retry-detail">重试</button></div></div>` : '';
+  const warning = error ? `<div class="banner" role="status">${ICON_WARN}<div><h3>${state.detail ? '任务详情刷新失败' : '无法读取任务详情'}</h3>
+    <p>${esc(error.status === 404 ? '找不到该任务。' : requestMessage(error))}</p><button class="outline-link" type="button" id="retry-detail">重试</button></div></div>` : '';
   const d = state.detail;
   if (!d) {
     detailEl.innerHTML = `<div class="detail-inner">${warning || '<div class="skeleton"><div class="bar short"></div><div class="bar tall"></div><div class="bar"></div><div class="bar tall"></div></div>'}</div>`;
   } else {
+    const hasProblem = d.blocker || d.actions?.blocker || ['failed', 'blocked'].includes(d.task.status);
     detailEl.innerHTML = `<div class="detail-inner dashboard-detail-inner">
-      ${warning}${dashboardHero(d)}
+      ${warning}${d.task.status === 'queued' && !d.worker.availability?.online ? `<div class="environment-notice">${ICON_WARN}<div><strong>尚未检测到 Worker</strong><span> 任务已保存，启动后会自动领取。</span></div><a href="#/environment">检查环境 →</a></div>` : ''}
+      ${hasProblem ? `<section aria-label="任务异常原因">${blockerHtml(d)}</section>` : ''}
+      ${dashboardHero(d)}
       <div class="dashboard-columns dashboard-main">${dashboardLifecycle(d)}${dashboardDecision(d)}</div>
       ${reportHtml(d)}
       <div class="dashboard-columns dashboard-bottom">${dashboardWorker(d)}${dashboardEvents(d)}</div>
@@ -408,16 +597,25 @@ async function runTaskAction(button) {
   const call_id = button.dataset.callId;
   const body = call_id ? { action, call_id } : { action };
   if (action === 'retry_call') {
-    if (!window.confirm(`调用 ${call_id} 的上游结果未知，可能已经计费。确认重新发送此调用？`)) return;
-    body.user_authorization = `RETRY ${call_id}`;
+    const ok = await openConfirmDialog({
+      title: '确认后重试',
+      message: '该调用的上游结果未知，重试可能产生重复计费。请核对调用编号后确认。',
+      submitLabel: '确认重试',
+      verifyCallId: call_id
+    });
+    if (!ok) return;
+    body.user_authorization = ['RETRY', call_id].join(' ');
   }
   state.taskActionPending = id;
   button.disabled = true;
   try {
     await api(`/api/tasks/${encodeURIComponent(id)}/actions`, { method: 'POST', body: JSON.stringify(body) });
     state.taskActionFeedback = { id, message: '已提交任务操作。' };
+    showToast('已提交任务操作。', 'success');
   } catch (error) {
-    state.taskActionFeedback = { id, message: requestMessage(error) };
+    const msg = requestMessage(error);
+    state.taskActionFeedback = { id, message: msg };
+    showToast(msg, 'error');
   } finally {
     state.taskActionPending = null;
     if (state.selectedId === id && state.route === 'tasks') {
@@ -469,10 +667,10 @@ function attachDetailEvents() {
       const value = button.dataset.copy;
       try {
         await navigator.clipboard.writeText(value);
-        const label = button.textContent;
-        button.textContent = '已复制';
-        setTimeout(() => { button.textContent = label; }, 1200);
-      } catch { /* Clipboard can be unavailable in some contexts. */ }
+        showToast('已复制任务编号。', 'success');
+      } catch {
+        showToast('复制失败，请手动选中任务编号。', 'error');
+      }
     });
   });
 }
@@ -511,11 +709,11 @@ function renderProviders() {
   providersListEl.innerHTML = list.length ? list.map((provider, index) => `
     <article class="provider-card">
       <div class="provider-card-head">
-        <div><h3>${esc(provider.label)}</h3><code>${esc(provider.id)}</code></div>
+        <div class="provider-card-title"><h3>${esc(provider.label)}</h3><code>${esc(provider.id)}</code></div>
         <button class="outline-link" type="button" data-edit-provider="${index}" aria-label="编辑 ${esc(provider.label)}">编辑</button>
       </div>
-      <p class="provider-meta">${esc(providerPresets[provider.protocol]?.label ?? provider.protocol)} · ${provider.models.length} 个模型</p>
-      <p class="provider-address mono">${esc(provider.base_url)}</p>
+      <p class="provider-meta">${esc(providerPresets[provider.protocol]?.label ?? provider.protocol)} · ${provider.models.length} 个模型 · ${provider.auth === 'none' ? '无认证' : provider.key_env ? `环境变量 ${esc(provider.key_env)}` : provider.has_api_key ? '已保存密钥' : '未配置密钥'}</p>
+      <p class="provider-address">${esc(provider.base_url)}</p>
     </article>`).join('') : '<p class="overview-empty">还没有供应商。新增后，可在角色模型中选择对应模型。</p>';
   renderProviderControls();
 }
@@ -669,6 +867,7 @@ async function saveProvider(event) {
     renderProviders();
     if (router.data?.revision === editor.revision) router.data.revision = suppliers.data.revision;
     setProviderFeedback(providersFeedbackEl, '供应商已保存。', 'success');
+    showToast('供应商已保存。', 'success');
     const rolesHadOtherRevision = settings.data && settings.data.revision !== editor.revision;
     await loadSettings(true, { preserveDraft: true, expectedRevision: suppliers.data.revision, rolesHadOtherRevision });
   } catch (error) {
@@ -825,17 +1024,15 @@ function settingRoleHtml(entry, index) {
     options.unshift(`<option value="existing" selected>${esc(modelLabel(selection))}（未在供应商目录中）</option>`);
   }
   return `<article class="setting-role" data-role-index="${index}">
-    <div class="setting-role-head">
-      <div><h2>${esc(roleLabel(entry.role))}</h2><p class="setting-role-name mono">${esc(entry.role)}</p></div>
-      <p class="setting-source">默认配置 <code>${esc(modelLabel(entry.base))}</code></p>
-    </div>
+    <div class="setting-role-head"><h3>${esc(roleLabel(entry.role))}</h3><span class="setting-role-name mono">${esc(entry.role)}</span></div>
+    <p class="setting-source">默认配置 <code>${esc(modelLabel(entry.base))}</code></p>
     <div class="setting-controls">
-      <label class="field-label">模型来源<select id="settings-choice-${index}" data-setting-source>
+      <label class="field-label"><span>模型来源</span><select id="settings-choice-${index}" data-setting-source>
         <option value="base" ${selection === null ? 'selected' : ''}>使用默认配置</option>
         ${entry.direct ? `<option value="direct" ${selection?.kind === 'direct' ? 'selected' : ''}>角色专用连接 · ${esc(entry.direct.provider)}</option>` : ''}
         ${options.length ? `<optgroup label="目录模型">${options.join('')}</optgroup>` : ''}
       </select></label>
-      ${entry.direct ? `<label class="field-label" data-direct-field ${selection?.kind === 'direct' ? '' : 'hidden'}>模型名称
+      ${entry.direct ? `<label class="field-label" data-direct-field ${selection?.kind === 'direct' ? '' : 'hidden'}><span>模型名称</span>
         <input id="settings-model-${index}" data-setting-model type="text" maxlength="160" value="${esc(selection?.kind === 'direct' ? selection.model : entry.direct.model)}" autocomplete="off" spellcheck="false">
       </label>` : ''}
     </div>
@@ -849,6 +1046,7 @@ function renderSettingsControls() {
   settingsReloadEl.disabled = busy;
   settingsSaveEl.disabled = busy || settings.stale || !settings.draft.size || invalid;
   renderProviderControls();
+  settingsDirtyEl.className = `settings-dirty${settings.draft.size && !invalid ? ' is-dirty' : ''}`;
   settingsDirtyEl.textContent = invalid ? '请输入角色专用连接的模型名称。'
     : settings.draft.size ? `${settings.draft.size} 个角色有未保存的更改` : '没有未保存的更改';
 }
@@ -869,7 +1067,16 @@ function setSettingsFeedback(message = '', kind = '') {
 function requestMessage(error) {
   if (error.name === 'AbortError') return '请求超时，请重试。';
   if (!error.status) return '无法从本机服务获取数据，请重试。';
-  return `请求失败（HTTP ${error.status}）。${error.serverMessage ? ` ${error.serverMessage}` : ''}`;
+  const known = {
+    invalid_input: '请求内容不符合要求。', invalid_settings: '设置内容不完整或格式不正确。',
+    invalid_action: '任务操作内容无效，请刷新详情后重试。', not_found: '找不到该任务。',
+    authorization_required: '请确认是否重试这一次上游调用。', invalid_retry: '当前调用已不处于可重试状态，请刷新详情。',
+    invalid_transition: '请先解决页面显示的阻塞原因，再继续原任务。', stale_settings: '设置已被其他操作修改，请刷新后重试。',
+    provider_unconfigured: '请先完成供应商配置。', probe_timeout: '连接测试超时。', probe_upstream: '供应商返回错误，请检查状态和权限。',
+    probe_response: '供应商返回的数据格式无效。', probe_network: '无法连接供应商，请检查地址和网络。'
+  };
+  const serverText = /[\u3400-\u9fff]/u.test(error.serverMessage ?? '') ? ` ${error.serverMessage}` : '';
+  return `${known[error.serverCode] ?? `请求失败（HTTP ${error.status}）。`}${serverText}`;
 }
 
 const router = { data: null, busy: false };
@@ -927,6 +1134,7 @@ async function saveRouter(event) {
     routerClearEl.checked = false;
     routerProxyEl.value = router.data.proxy_url;
     setProviderFeedback(routerStatusEl, '决策设置已保存。', 'success');
+    showToast('决策设置已保存。', 'success');
   } catch (error) {
     setProviderFeedback(routerStatusEl, error.status === 409
       ? '决策设置已在别处更新。请重新加载并核对后保存。'
@@ -936,9 +1144,17 @@ async function saveRouter(event) {
     renderRouter();
   }
 }
+
 async function loadSettings(reload = false, { preserveDraft = false, expectedRevision, rolesHadOtherRevision = false } = {}) {
   if (settings.busy || (!reload && settings.data)) return;
-  if (reload && !preserveDraft && settings.draft.size && !window.confirm('重新加载成功后将清除未保存的更改。继续吗？')) return;
+  if (reload && !preserveDraft && settings.draft.size) {
+    const confirmed = await openConfirmDialog({
+      title: '重新加载模型设置',
+      message: '重新加载成功后将清除当前未保存的角色更改，是否继续？',
+      submitLabel: '继续加载'
+    });
+    if (!confirmed) return;
+  }
   settings.busy = true;
   renderSettingsControls();
   setSettingsFeedback('正在读取模型设置…');
@@ -977,6 +1193,7 @@ async function saveSettings(event) {
     settings.draft.clear();
     renderSettings();
     setSettingsFeedback('模型设置已保存。', 'success');
+    showToast('角色模型设置已保存。', 'success');
   } catch (error) {
     if (error.status === 409) {
       settings.stale = true;
@@ -1010,11 +1227,111 @@ function updateSettingsDraft(event) {
 
 function taskHref(id) { return `#/task/${encodeURIComponent(id)}`; }
 
+function renderEnvironment() {
+  const data = environment.data;
+  const busy = environment.busy || data?.testing;
+  const allButton = $('#environment-test-all');
+  allButton.disabled = !data || busy || !data.targets.some(target => target.configured);
+  allButton.textContent = busy ? '正在测试…' : '测试全部连接';
+  $('#environment-feedback').textContent = environment.error ? `无法读取环境。${requestMessage(environment.error)}` : environment.feedback;
+  if (!data) return;
+  const online = data.worker.online > 0;
+  const configured = data.targets.filter(target => target.id === 'router' || target.id === 'analysis').every(target => target.configured);
+  const failed = data.targets.some(target => ['router', 'analysis'].includes(target.id) && target.result?.status === 'failed');
+  const summary = $('#environment-summary');
+  summary.className = `environment-summary ${failed ? 'is-error' : online && configured ? 'is-ready' : 'is-waiting'}`;
+  const heading = !online ? (data.worker.queued ? '自动任务正在等待 Worker' : '尚未检测到 Worker')
+    : !configured ? '自动执行所需的基础模型配置不完整' : failed ? '基础模型连接测试有失败' : 'Worker 在线，基础模型已配置';
+  const summaryIcon = failed ? ICON_WARN : online && configured ? ICON_CHECK : ICON_WARN;
+  summary.innerHTML = `${summaryIcon}<div><strong>${heading}</strong>
+    <span>${!online ? `${data.worker.queued} 个任务排队；尚未检测到处理此队列的 Worker。` : '模型可用性以最近测试结果为准，Worker 进程的密钥环境可能不同。'}</span></div>`;
+  const workerBadge = $('#environment-worker-status');
+  workerBadge.className = `pill ${online ? 'is-passed' : 'is-env-failed'}`;
+  workerBadge.textContent = online ? `${data.worker.online} 个进程在线` : ({ not_seen: '未检测到', offline: '已停止', stale: '心跳过期或进程已退出' }[data.worker.state] || '离线');
+  const workerMarkup = `<dl class="environment-facts">
+    <div><dt>最近心跳</dt><dd class="mono">${esc(formatFull(data.worker.last_seen))}</dd></div>
+    <div><dt>在线进程</dt><dd>${esc(data.worker.instances.map(instance => instance.pid).join('、') || '无')}</dd></div>
+    <div><dt>等待领取</dt><dd><span class="${data.worker.queued ? 'is-queued-count' : ''}">${esc(data.worker.queued)} 个任务</span></dd></div>
+  </dl>
+  <details id="environment-command" class="environment-command-box" ${!online ? 'open' : ''}>
+    <summary class="environment-command-summary">
+      <span class="environment-command-title">${ICON_CHEVRON}<span>Worker 启动命令</span></span>
+      <button type="button" id="environment-copy" class="outline-link">复制命令</button>
+    </summary>
+    <p class="environment-command-note">使用与当前页面相同的任务库；启动后会领取原任务。</p>
+    <pre class="code-block"><code>${esc(data.worker.command)}</code></pre>
+  </details>`;
+  const workerEl = $('#environment-worker');
+  if (workerEl.dataset.content !== workerMarkup) {
+    const commandOpen = $('#environment-command')?.open;
+    workerEl.innerHTML = workerMarkup;
+    if (commandOpen !== undefined) $('#environment-command').open = commandOpen;
+    workerEl.dataset.content = workerMarkup;
+  }
+  const rows = data.targets.map(target => {
+    const result = target.result;
+    const status = !target.configured ? '未配置' : result?.status === 'passed' ? '最近测试通过' : result?.status === 'failed' ? '测试失败' : result?.status === 'running' ? '正在测试' : '已配置 · 未测试';
+    const tone = !target.configured ? 'is-unconfigured' : result?.status === 'failed' ? 'is-env-failed' : result?.status === 'passed' ? 'is-passed' : result?.status === 'running' ? 'is-testing' : 'is-untested';
+    const subMessage = result?.status === 'failed' ? result.message : result?.status === 'running' ? result.message : target.message;
+    const sharedText = result?.shared_with?.length ? `与 ${result.shared_with.map(id => roleLabel(id)).join('、')} 共用结果` : '';
+    const testMeta = !result ? '—' : result.elapsed_ms === null ? '正在测试' : duration(result.elapsed_ms);
+    return `<tr><th scope="row">${esc(target.id === 'router' ? 'JEV 决策' : ROLE_LABELS[target.id])}</th>
+      <td data-label="供应商" class="mono">${esc(target.provider || '—')}</td>
+      <td data-label="模型" class="mono">${esc(target.model || '—')}</td>
+      <td data-label="状态"><span class="pill ${tone}">${esc(status)}</span><small>${esc(subMessage)}</small></td>
+      <td data-label="最近测试"><span class="mono">${esc(testMeta)}</span><small>${esc(sharedText || (result?.checked_at ? formatFull(result.checked_at) : ''))}</small></td>
+      <td><button type="button" class="outline-link" data-environment-test="${target.id}" ${!target.configured || busy ? 'disabled' : ''}>${result?.status === 'failed' ? '重试' : '测试'}</button></td></tr>`;
+  }).join('');
+  const connections = $('#environment-connections');
+  const table = `<table class="environment-table"><thead><tr><th>角色</th><th>供应商</th><th>模型</th><th>状态</th><th>最近测试</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table>`;
+  if (connections.dataset.content !== table) { connections.innerHTML = table; connections.dataset.content = table; }
+  $('#environment-runtime').innerHTML = `<div><dt>Web Node</dt><dd class="mono">${esc(data.runtime.node_version)}</dd></div><div><dt>任务库</dt><dd class="mono">${esc(data.runtime.store)}</dd></div><div><dt>最近检查</dt><dd class="mono">${esc(formatFull(data.checked_at))}</dd></div>`;
+}
+
+async function loadEnvironment() {
+  if (environment.request) return environment.request;
+  environment.request = (async () => {
+    try {
+      environment.data = await api('/api/environment');
+      environment.error = null;
+      environment.lastSync = Date.now();
+    } catch (error) { environment.error = error; }
+    finally { environment.request = null; if (state.route === 'environment') renderEnvironment(); updateSync(); }
+  })();
+  return environment.request;
+}
+
+async function testEnvironment(targets) {
+  if (environment.busy || environment.data?.testing) return;
+  environment.busy = true;
+  environment.feedback = '正在测试连接…';
+  renderEnvironment();
+  const poll = setInterval(() => void loadEnvironment(), 1000);
+  try {
+    environment.data = await api('/api/environment/test', { method: 'POST', body: JSON.stringify({ targets }) }, 70000);
+    environment.feedback = '连接检查已完成。';
+    showToast('连接检查已完成。', 'success');
+  } catch (error) {
+    const msg = requestMessage(error);
+    environment.feedback = msg;
+    showToast(msg, 'error');
+  } finally {
+    clearInterval(poll);
+    environment.busy = false;
+    await loadEnvironment();
+    if (state.route === 'environment') renderEnvironment();
+  }
+}
+
 function renderHealth() {
   const data = state.health;
   const error = state.healthError;
   const kind = error || data?.ok === false ? 'error' : data ? 'ok' : 'pending';
   const message = error ? '本机监控连接异常' : data?.ok === false ? '本机监控异常' : data ? '本机监控已连接' : '正在连接本机监控…';
+  const workerWarning = $('#health-worker-warning');
+  workerWarning.hidden = !data || data.worker?.online > 0;
+  workerWarning.className = 'environment-notice';
+  workerWarning.innerHTML = `${ICON_WARN}<div><strong>尚未检测到 Worker</strong><span> 自动任务会等待领取。</span></div><a href="#/environment">检查环境 →</a>`;
   healthServiceEl.className = `health-service is-${kind}`;
   healthServiceEl.innerHTML = `<span class="health-dot"></span><strong>${message}</strong>${data?.now ? `<small>${error ? '上次检查' : '检查时间'} ${esc(formatFull(data.now))}</small>` : ''}`;
   healthCountsEl.innerHTML = FILTERS.slice(1).map(({ key, label }) => `
@@ -1023,14 +1340,14 @@ function renderHealth() {
     </a>`).join('');
   const exceptions = data?.exceptions;
   if (!exceptions?.length) {
-    const message = error ? requestMessage(error) : data ? '最近没有阻塞或失败的任务。' : '正在读取最近异常…';
-    healthExceptionsEl.innerHTML = `<p class="overview-empty">${esc(message)}</p>`;
+    const msg = error ? requestMessage(error) : data ? '最近没有阻塞或失败的任务。' : '正在读取最近异常…';
+    healthExceptionsEl.innerHTML = `<p class="overview-empty">${esc(msg)}</p>`;
     return;
   }
   healthExceptionsEl.innerHTML = `<ul class="exception-list">${exceptions.map(task => `
     <li><a class="exception-row" href="${taskHref(task.id)}">
       ${pill(task.status)}
-      <span class="exception-copy"><strong>${esc(task.title || task.short_id || task.id)}</strong>${task.blocker?.message ? `<span>${esc(task.blocker.message)}</span>` : ''}</span>
+      <span class="exception-copy"><strong>${esc(task.title || task.short_id || task.id)}</strong><span>${esc(taskProblem(task.blocker)[0])}</span></span>
       <span class="exception-time" title="${esc(formatFull(task.updated))}">${esc(relative(task.updated))}</span>
       <span class="exception-arrow" aria-hidden="true">→</span>
     </a></li>`).join('')}</ul>`;
@@ -1047,7 +1364,7 @@ function parseHashRoute() {
     const filter = new URLSearchParams(query).get('status');
     return { page: 'tasks', id: null, filter: FILTERS.some(item => item.key === filter) ? filter : 'all' };
   }
-  return { page: path === '/settings' ? 'settings' : path === '/health' ? 'health' : 'tasks', id: null, filter: 'all' };
+  return { page: path === '/environment' ? 'environment' : path === '/settings' ? 'settings' : path === '/health' ? 'health' : 'tasks', id: null, filter: 'all' };
 }
 
 function applyHash() {
@@ -1056,6 +1373,7 @@ function applyHash() {
   healthView.hidden = next.page !== 'health';
   tasksView.hidden = next.page !== 'tasks';
   settingsView.hidden = next.page !== 'settings';
+  environmentView.hidden = next.page !== 'environment';
   const showTasks = next.page === 'tasks';
   document.body.classList.toggle('is-task-view', showTasks);
   monitorActions.hidden = next.page === 'settings';
@@ -1063,7 +1381,7 @@ function applyHash() {
     if (link.dataset.page === next.page) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
   });
-  document.title = `${next.page === 'health' ? '运行健康' : next.page === 'settings' ? '模型设置' : '任务'} · AI Orchestrator`;
+  document.title = `${next.page === 'environment' ? '环境检查' : next.page === 'health' ? '运行健康' : next.page === 'settings' ? '模型设置' : '任务'} · AI Orchestrator`;
   if (next.page === 'tasks') {
     if (next.filter) {
       state.filter = next.filter;
@@ -1086,7 +1404,6 @@ function applyHash() {
 function setDefaultExpanded(detail) {
   state.expandedFor = detail.task.id;
   state.expanded = new Set();
-
 }
 
 async function api(path, options = {}, timeoutMs = 8000) {
@@ -1103,6 +1420,7 @@ async function api(path, options = {}, timeoutMs = 8000) {
       error.status = response.status;
       try {
         const body = await response.json();
+        if (typeof body?.error?.code === 'string') error.serverCode = body.error.code;
         if (typeof body?.error?.message === 'string') error.serverMessage = body.error.message;
       } catch { /* keep the status message. */ }
       throw error;
@@ -1198,15 +1516,16 @@ async function refresh(force = false) {
     return;
   }
   if ((!state.auto || document.hidden) && !force) return;
-  if (state.route === 'health') await loadHealth();
+  if (state.route === 'environment') await loadEnvironment();
+  else if (state.route === 'health') await loadHealth();
   else await Promise.all([loadTasks(), loadDetail(state.selectedId)]);
 }
 
 function updateSync() {
   state.now = Date.now();
   const health = state.route === 'health';
-  const error = health ? state.healthError || state.health?.ok === false : state.taskError;
-  const lastSync = health ? state.lastHealthSync : state.lastTasksSync;
+  const error = state.route === 'environment' ? environment.error : health ? state.healthError || state.health?.ok === false : state.taskError;
+  const lastSync = state.route === 'environment' ? environment.lastSync : health ? state.lastHealthSync : state.lastTasksSync;
   let status = 'pending';
   let message = '连接中…';
   if (error) {
@@ -1231,12 +1550,40 @@ function applyTheme(theme) {
   const value = theme === 'light' ? 'light' : 'dark';
   document.documentElement.dataset.theme = value;
   const next = value === 'dark' ? '切换浅色主题' : '切换深色主题';
-  themeToggle.textContent = value === 'dark' ? '☀' : '◐';
+  themeToggle.innerHTML = value === 'dark' ? ICON_MOON : ICON_SUN;
   themeToggle.setAttribute('aria-label', next);
   themeToggle.title = next;
 }
 
 function bind() {
+  $('#environment-reload').addEventListener('click', () => void loadEnvironment());
+  $('#environment-test-all').addEventListener('click', async () => {
+    const targets = environment.data?.targets.filter(target => target.configured).map(target => target.id) ?? [];
+    if (!targets.length) return;
+    const ok = await openConfirmDialog({
+      title: '测试全部连接',
+      message: `将依次测试 ${targets.length} 个已配置角色的连接，可能消耗额度。`,
+      submitLabel: '开始测试'
+    });
+    if (ok) void testEnvironment(targets);
+  });
+  environmentView.addEventListener('click', async event => {
+    const test = event.target.closest('[data-environment-test]');
+    if (test) { void testEnvironment([test.dataset.environmentTest]); return; }
+    const copyBtn = event.target.closest('#environment-copy');
+    if (!copyBtn) return;
+    event.preventDefault();
+    event.stopPropagation();
+    try {
+      await navigator.clipboard.writeText(environment.data.worker.command);
+      environment.feedback = '已复制 Worker 启动命令。';
+      showToast('已复制 Worker 启动命令。', 'success');
+    } catch {
+      environment.feedback = '复制失败，请选中下方命令。';
+      showToast('复制失败，请手动选中命令。', 'error');
+    }
+    $('#environment-feedback').textContent = environment.feedback;
+  });
   filtersEl.addEventListener('click', event => {
     const button = event.target.closest('[data-filter]');
     if (!button) return;
