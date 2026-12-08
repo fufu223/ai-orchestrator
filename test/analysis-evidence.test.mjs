@@ -84,3 +84,20 @@ test('captureAnalysisEvidence validates request bounds, skips build dirs, and to
     assert.match(reads[2].text, /^\[Unavailable:/);
   });
 });
+
+test('analysisResponse tolerates brief prose preamble or fenced JSON while rejecting non-JSON prose', () => {
+  const withPreamble = '目录遍历主体尚未包含在现有证据片段里。{"outcome":"need_evidence","requests":[{"kind":"read_file","path":"src/analysis.ts"}]}';
+  const parsedPreamble = analysisResponse(withPreamble, []);
+  assert.equal(parsedPreamble.outcome, 'need_evidence');
+  assert.equal(parsedPreamble.requests[0].path, 'src/analysis.ts');
+
+  const withFencedBlock = 'Here is the result:\n```json\n{"outcome":"analysis_complete","conclusion":"Done.","evidence_refs":[],"hypotheses":[],"open_questions":[]}\n```';
+  const parsedFence = analysisResponse(withFencedBlock, []);
+  assert.equal(parsedFence.outcome, 'analysis_complete');
+  assert.equal(parsedFence.conclusion, 'Done.');
+
+  assert.throws(() => analysisResponse('First inspect the repository, then provide a conclusion.', []),
+    error => error.code === 'analysis_result_invalid');
+  assert.throws(() => analysisResponse('No valid outcome here {"foo": 1}', []),
+    error => error.code === 'analysis_result_invalid');
+});

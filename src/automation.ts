@@ -302,6 +302,11 @@ async function processTask(db: DatabaseSync, dir: string, task: string, send?: t
         ...verifiedFacts,
         ...previous.reverse().map(v => `Prior ${v.role} opinion: ${String(v.result).slice(0, 4000)}`)].slice(0, 32);
       const structured = role === 'analysis' && (!prior || JSON.parse(String(prior.original_input)).question?.startsWith('Perform the requested analysis'));
+      const maxItemText = 15_000;
+      const formatEvidenceItem = (item: AnalysisEvidence) => {
+        const body = item.text.length > maxItemText ? `${item.text.slice(0, maxItemText)}\n...[truncated]` : item.text;
+        return `${item.ref} (${item.source.slice(0, 240)}): ${body}`;
+      };
       let roleEvidence: string[] = [];
       if (!structured && (!prior || !retry)) {
         const capturedRows = db.prepare(`SELECT result FROM events WHERE task_id=? AND category='analysis_evidence' ORDER BY rowid`).all(task);
@@ -318,7 +323,7 @@ async function processTask(db: DatabaseSync, dir: string, task: string, send?: t
               ...allCaptured.filter(item => citedRefs.has(item.ref)),
               ...allCaptured.filter(item => !citedRefs.has(item.ref))
             ].slice(0, 16);
-            roleEvidence = prioritized.map(item => `${item.ref} (${item.source.slice(0, 240)}): ${item.text.slice(0, 3700)}`);
+            roleEvidence = prioritized.map(formatEvidenceItem);
           } catch (error) {
             if (!(error instanceof Fault) || error.code !== 'evidence_denied') throw error;
           }
@@ -338,7 +343,7 @@ async function processTask(db: DatabaseSync, dir: string, task: string, send?: t
       const ready = structured && prior?.status === 'done' && prior.id !== lastEvidenceCall;
       if (structured && !retry) {
         request.question = `${analysisQuestion}\n${childAllowed ? 'A child is permitted.' : 'A child is not permitted for this task.'}`;
-        request.evidence = evidence.map(item => `${item.ref} (${item.source.slice(0, 240)}): ${item.text.slice(0, 3700)}`);
+        request.evidence = evidence.slice(-32).map(formatEvidenceItem);
       }
       const result = ready ? callView(prior) : await delegateModel(db, dir, {
         ...request, ...(retry && !safeRetry ? { retry_of_call_id: retry, user_authorization: `RETRY ${retry}` } : {})

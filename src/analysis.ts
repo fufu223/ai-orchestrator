@@ -98,14 +98,55 @@ function parseRequest(value: unknown): AnalysisEvidenceRequest {
   throw invalid('Unsupported evidence request kind.');
 }
 
+function extractJsonObject(text: string): unknown {
+  const trimmed = text.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
+  try { return JSON.parse(trimmed); } catch { /* Fall back to extracting an embedded JSON object. */ }
+  const blocks = [...text.matchAll(/```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```/gi)];
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    try {
+      const candidate = JSON.parse(blocks[i]![1]!.trim());
+      if (candidate && typeof candidate === 'object' && !Array.isArray(candidate) && typeof (candidate as Record<string, unknown>).outcome === 'string')
+        return candidate;
+    } catch { /* Continue scanning blocks. */ }
+  }
+  const candidates: string[] = [];
+  let start = -1;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') { inString = true; continue; }
+    if (ch === '{') {
+      if (depth === 0) start = i;
+      depth++;
+    } else if (ch === '}' && depth > 0) {
+      depth--;
+      if (depth === 0 && start >= 0) {
+        candidates.push(text.slice(start, i + 1));
+        start = -1;
+      }
+    }
+  }
+  for (let i = candidates.length - 1; i >= 0; i--) {
+    try {
+      const candidate = JSON.parse(candidates[i]!);
+      if (candidate && typeof candidate === 'object' && !Array.isArray(candidate) && typeof (candidate as Record<string, unknown>).outcome === 'string')
+        return candidate;
+    } catch { /* Continue scanning objects. */ }
+  }
+  throw invalid();
+}
+
 export function analysisResponse(text: string, knownRefs: string[]): AnalysisResponse {
   if (typeof text !== 'string' || text.length > 200_000) throw invalid();
-  let parsed: unknown;
-  try {
-    const trimmed = text.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
-    parsed = JSON.parse(trimmed);
-  } catch { throw invalid(); }
-  const value = asRecord(parsed);
+  const value = asRecord(extractJsonObject(text));
   if (!value) throw invalid();
   if (!Array.isArray(knownRefs) || knownRefs.length > 512 || knownRefs.some(ref => typeof ref !== 'string' || !ref.trim())) throw invalid('Invalid known evidence references.');
   const known = new Set(knownRefs);

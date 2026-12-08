@@ -74,6 +74,10 @@ async function fixture(t) {
       return res.end(`data: ${JSON.stringify({ choices: [{ delta: { content }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`);
     }
     if (model.mode === 'error') { res.writeHead(503); return res.end('temporarily unavailable'); }
+    if (model.mode === 'invalid-json') {
+      res.setHeader('content-type', 'application/json');
+      return res.end(JSON.stringify({ choices: [{ message: { content: 'not valid json' } }], usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 } }));
+    }
     res.setHeader('content-type', 'application/json');
     res.end(JSON.stringify({
       choices: [{ message: { content: raw.includes('Perform the requested analysis') ? JSON.stringify({ outcome: 'analysis_complete', conclusion: 'Mock result for the fixture.', evidence_refs: [], hypotheses: [], open_questions: [] }) : 'Mock result for the fixture.' } }],
@@ -864,4 +868,22 @@ test('monitor lists child blockers, supports attempt>=2 retryable flags, and del
   assert.equal(parentSummary.status, 'blocked');
   assert.equal(parentSummary.blocker.code, 'child_blocked');
   assert.ok(parent);
+});
+
+test('failed tasks mark claimed steps as failed and retain last model in list', async t => {
+  const f = await fixture(t);
+  f.configure({ models: ['analysis'] });
+  f.model.mode = 'invalid-json';
+  const task = f.submitTaskWith(f.submitInput({ title: 'Failed analysis view', idempotency_key: 'failed-analysis-view' }));
+  await f.run({ analysis: 0.9 });
+  const { call } = await f.web();
+  const detail = (await call(`/api/tasks/${task.task_id}`)).body;
+  assert.equal(detail.task.status, 'failed');
+  assert.equal(detail.task.provider, 'analysis');
+  assert.equal(detail.task.model, 'mock-analysis');
+  assert.equal(detail.lifecycle.find(node => node.phase === 'analysis').status, 'failed');
+  const list = (await call('/api/tasks?status=failed')).body;
+  const summary = list.tasks.find(item => item.task_id === task.task_id);
+  assert.equal(summary.provider, 'analysis');
+  assert.equal(summary.model, 'mock-analysis');
 });

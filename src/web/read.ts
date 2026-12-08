@@ -94,7 +94,7 @@ function viewEvent(event: DbRow) {
   };
 }
 
-function stepStatus(step: DbRow, calls: DbRow[]) {
+function stepStatus(step: DbRow, calls: DbRow[], taskTerminal?: 'failed' | 'blocked') {
   const latest = calls.at(-1);
   if (latest) {
     const status = callStatus(latest);
@@ -102,11 +102,11 @@ function stepStatus(step: DbRow, calls: DbRow[]) {
     if (status === 'unknown') return 'blocked';
   }
   if (asText(step.status) === 'done') return 'done';
-  if (asText(step.status) === 'claimed') return 'running';
+  if (asText(step.status) === 'claimed') return taskTerminal ?? 'running';
   return 'waiting';
 }
 
-function buildTimeline(steps: DbRow[], calls: DbRow[], events: DbRow[]) {
+function buildTimeline(steps: DbRow[], calls: DbRow[], events: DbRow[], taskTerminal?: 'failed' | 'blocked') {
   const retriedIds = new Set(calls.map(c => c.retry_of_call_id).filter(Boolean).map(asText));
   const callsByStep = new Map<string, DbRow[]>();
   for (const call of calls) {
@@ -146,7 +146,7 @@ function buildTimeline(steps: DbRow[], calls: DbRow[], events: DbRow[]) {
       ...events.map(event => event.created ?? 0).filter(time => time > 0)
     ];
     const ended = finished.length ? Math.max(...finished) : null;
-    const status = stepStatus(step, rawCalls);
+    const status = stepStatus(step, rawCalls, taskTerminal);
     const error = latest?.status === 'unknown' ? latest.diagnostic : null;
     const seq = asNumber(step.seq);
     return {
@@ -287,7 +287,9 @@ type Context = { steps: DbRow[]; calls: DbRow[]; events: DbRow[]; timeline: Retu
   status: TaskStatus; updated: number; request: ReturnType<typeof requestView> };
 
 function buildContext(task: DbRow, steps: DbRow[], calls: DbRow[], events: DbRow[]): Context {
-  const timeline = buildTimeline(steps, calls, events);
+  const status = taskStatus(task, calls);
+  const taskTerminal = status === 'failed' || status === 'blocked' ? status : undefined;
+  const timeline = buildTimeline(steps, calls, events, taskTerminal);
   const request = requestView(task.input);
   const timestamps = [
     asNumber(task.created),
@@ -297,7 +299,7 @@ function buildContext(task: DbRow, steps: DbRow[], calls: DbRow[], events: DbRow
   ].filter(time => time > 0);
   return {
     steps, calls, events, timeline,
-    status: taskStatus(task, calls),
+    status,
     updated: timestamps.length ? Math.max(...timestamps) : asNumber(task.created),
     request
   };
@@ -355,6 +357,9 @@ function actionsOf(db: DatabaseSync, id: string) {
 
 function summaryOf(task: DbRow, context: Context) {
   const current = currentOf(context.timeline, context.status === 'done' || context.status === 'failed');
+  const lastModel = [...context.timeline].reverse().find(node => node.role !== 'router' && node.model)
+    ?? [...context.timeline].reverse().find(node => node.model)
+    ?? null;
   const decision = decisionView(task.decision);
   const bindings = bindingsView(task.bindings);
   const mode = context.request.mode;
@@ -368,8 +373,8 @@ function summaryOf(task: DbRow, context: Context) {
     mode,
     role: current?.role ?? null,
     phase: current?.phase ?? null,
-    provider: current?.provider ?? null,
-    model: current?.model ?? null,
+    provider: current?.provider ?? lastModel?.provider ?? null,
+    model: current?.model ?? lastModel?.model ?? null,
     step: current ? { step_id: current.step_id, label: current.label, status: current.status } : null,
     steps_done: context.timeline.filter(node => node.status === 'done').length,
     steps_total: context.timeline.length + (workflowView(task.workflow)?.remaining.length ?? 0),
