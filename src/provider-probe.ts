@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { configuredSecrets, envName, storedProbeKey } from './catalog.js';
 import { Fault, guard, redact } from './protection.js';
 import { authModes, endpointModes, gatewayHeaders, modelEndpoint, protocols, providerAuth, providerHeaders, validateEndpoint, type Protocol, type AuthMode, type EndpointMode } from './model-endpoint.js';
-import { MODEL_CALL_TIMEOUT_MS, requestBody, unpackReply } from './provider.js';
+import { requestBody, unpackReply } from './provider.js';
 import { directFetch } from './transport.js';
 
 const probe = z.strictObject({
@@ -88,7 +88,7 @@ export async function probeModelConnection(input: {
   ], input.reasoning_effort);
   if (input.protocol === 'anthropic_messages') request.max_tokens = 32;
   if (input.protocol === 'gemini') request.generationConfig = { maxOutputTokens: 32 };
-  const signal = AbortSignal.timeout(MODEL_CALL_TIMEOUT_MS);
+  const signal = AbortSignal.timeout(45_000);
   const started = Date.now();
   try {
     const reply = await jsonReply(await send(modelEndpoint(url, input.protocol, input.endpoint_mode, input.model), {
@@ -102,7 +102,7 @@ export async function probeModelConnection(input: {
   } catch (error) {
     if (error instanceof Fault) throw error;
     throw new Fault(signal.aborted ? 'probe_timeout' : 'probe_network',
-      signal.aborted ? `请求在 ${MODEL_CALL_TIMEOUT_MS / 1000} 秒内未完成。` : '无法连接供应商，请检查地址、网络和服务状态。');
+      signal.aborted ? '请求在 45 秒内未完成。' : '无法连接供应商，请检查地址、网络和服务状态。');
   }
 }
 

@@ -47,7 +47,7 @@ export function advanceWorkflow(db: DatabaseSync, task: string, failed = false) 
   if (failed) {
     const auto = db.prepare('SELECT repairs FROM automation WHERE task_id=?').get(task);
     if (auto && (!plan.roles.development || Number(auto.repairs) >= 1)) {
-      db.prepare("UPDATE automation SET status='failed', blocker=? WHERE task_id=?")
+      db.prepare("UPDATE automation SET status='failed', blocker=?, owner=NULL, claimed_at=NULL WHERE task_id=?")
         .run(JSON.stringify({ code: 'tests_failed', message: 'Configured verification returned a nonzero exit code.' }), task);
       return null;
     }

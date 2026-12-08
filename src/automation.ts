@@ -13,8 +13,9 @@ import { beginAutomaticWorkflow, advanceWorkflow } from './workflow.js';
 import { isSafeTransient } from './retry.js';
 import { requireEvidenceAccess } from './provider.js';
 import { snapshot } from './worktree.js';
-import { parentFor, taskActionState, taskChildren, taskRelation } from './task-graph.js';
+import { parentFor, taskActionState, taskChildren, taskRelation, unfinishedChild } from './task-graph.js';
 import { analysisQuestion, analysisResponse, captureAnalysisEvidence, type AnalysisEvidence } from './analysis.js';
+import { ownerAlive } from './worker-status.js';
 
 type Blocker = { code: string; message: string; call_id?: string; retryable?: boolean; issues?: ConfigIssue[]; command?: string };
 type State = { task_id: string; status: string; blocker: string | null; input: string; snapshot: string;
@@ -122,6 +123,14 @@ export function resolveTask(db: DatabaseSync, input: Resolution, inTransaction =
     if (!state) throw new Fault('not_found', 'Automatic task not found.');
     const blocker = state.blocker ? JSON.parse(state.blocker) as Blocker : null;
     const result = () => ({ task_id: task, ...automationView(db, task)! });
+    if (input.action === 'cancel') {
+      if (state.status === 'done') return result();
+      if (state.status === 'running')
+        throw new Fault('invalid_transition', 'A running task cannot be cancelled while a worker owns it.');
+      db.prepare("UPDATE automation SET status='failed',blocker=?,owner=NULL,claimed_at=NULL,next_retry_at=NULL,retry_call=NULL WHERE task_id=?")
+        .run(JSON.stringify({ code: 'cancelled', message: 'Task cancelled by user.' }), task);
+      return result();
+    }
     if (input.action === 'retry_call') {
       if (!input.call_id || !input.user_authorization || input.user_authorization !== `RETRY ${input.call_id}`)
         throw new Fault('authorization_required', 'Obtain explicit user authorization for this call ID: RETRY <call_id>.');
@@ -138,8 +147,33 @@ export function resolveTask(db: DatabaseSync, input: Resolution, inTransaction =
       if (input.call_id && state.retry_call === input.call_id && !blocker) return result();
       if (!input.call_id || !['queued', 'blocked'].includes(state.status) || !['transient_retry', 'transient_retry_exhausted'].includes(blocker?.code ?? '') || blocker?.call_id !== input.call_id)
         throw new Fault('invalid_retry', 'This task has no safe transient retry waiting.');
-      db.prepare('UPDATE automation SET next_retry_at=NULL,retry_call=? WHERE task_id=?').run(input.call_id, task);
+      if (blocker?.code === 'transient_retry_exhausted')
+        db.prepare('UPDATE automation SET next_retry_at=NULL,retry_call=?,retry_count=0 WHERE task_id=?').run(input.call_id, task);
+      else db.prepare('UPDATE automation SET next_retry_at=NULL,retry_call=? WHERE task_id=?').run(input.call_id, task);
     } else {
+      const child = state.status === 'queued' ? unfinishedChild(db, task) : null;
+      if (child) {
+        if (child.status !== 'failed')
+          throw new Fault('invalid_transition', 'Wait for the running or blocked child task before resuming the parent.');
+        const openChildren = db.prepare(`SELECT t.id, a.status, a.blocker FROM tasks t JOIN automation a ON a.task_id=t.id
+          WHERE t.parent_task_id=? AND a.status!='done'
+            AND NOT (a.status='failed' AND EXISTS (
+              SELECT 1 FROM events e WHERE e.task_id=? AND e.category='child_dismissed' AND e.idempotency_key='dismiss:' || t.id
+            ))`).all(task, task) as { id: string; status: string; blocker: string | null }[];
+        if (openChildren.some(item => item.status !== 'failed'))
+          throw new Fault('invalid_transition', 'Resolve or cancel blocked child tasks before resuming the parent.');
+        const step = db.prepare("SELECT id FROM steps WHERE task_id=? AND status!='done' ORDER BY seq LIMIT 1").get(task)
+          ?? db.prepare('SELECT id FROM steps WHERE task_id=? ORDER BY seq DESC LIMIT 1').get(task);
+        if (!step) throw new Fault('invalid_step', 'No step found on parent task.');
+        for (const failedChild of openChildren) {
+          db.prepare(`INSERT OR IGNORE INTO events(id,task_id,step_id,idempotency_key,input_hash,category,summary,evidence,result)
+            VALUES(?,?,?,?,?,'child_dismissed',?,'[]',?)`).run(
+            randomUUID(), task, String(step.id), `dismiss:${failedChild.id}`, fingerprint({ task, child: failedChild.id }),
+            `Dismissed failed child task ${failedChild.id}.`,
+            JSON.stringify({ child_task_id: failedChild.id, blocker: failedChild.blocker ? JSON.parse(failedChild.blocker) : null }));
+        }
+        return result();
+      }
       if (state.status === 'queued' || state.status === 'running' || state.status === 'done') return result();
       if (state.status !== 'blocked' || !['configuration_required', 'runner_required', 'worktree_changed', 'evidence_denied'].includes(blocker?.code ?? ''))
         throw new Fault('invalid_transition', 'This task cannot resume without resolving its specific blocker.');
@@ -185,8 +219,12 @@ function unknownCall(db: DatabaseSync, task: string, call: { call_id: unknown; a
     call_id: String(call.call_id), retryable: true });
 }
 
-async function processTask(db: DatabaseSync, dir: string, task: string, send?: typeof fetch) {
+async function processTask(db: DatabaseSync, dir: string, task: string, send?: typeof fetch, shouldStop?: () => boolean) {
   for (;;) {
+    if (shouldStop?.()) {
+      db.prepare("UPDATE automation SET status='queued',owner=NULL,claimed_at=NULL WHERE task_id=? AND status='running'").run(task);
+      return;
+    }
     const state = getState(db, task)!;
     if (state.status !== 'running') return;
     if (state.closed) {
@@ -225,6 +263,7 @@ async function processTask(db: DatabaseSync, dir: string, task: string, send?: t
       if (!config) return;
       const result = await routeTask(db, task, id, input, config.key!, retry, send, config.proxyUrl, safeRetry);
       if (result.status !== 'done') { recordCallFailure(db, task, result); return; }
+      db.prepare('UPDATE automation SET retry_count=0 WHERE task_id=?').run(task);
       continue;
     }
     const decision: Decision = JSON.parse(state.decision);
@@ -244,18 +283,51 @@ async function processTask(db: DatabaseSync, dir: string, task: string, send?: t
       const bindings: Partial<Record<Role, Binding>> = JSON.parse(state.bindings);
       if (!configured(db, dir, task, [role], false, bindings)) return;
       const previous = db.prepare(`SELECT role,result FROM calls WHERE task_id=? AND role!='router' AND status='done' ORDER BY rowid DESC LIMIT 5`).all(task);
-      const verified = db.prepare(`SELECT summary FROM events WHERE task_id=? AND category='verified' ORDER BY rowid DESC LIMIT 5`).all(task);
+      const verified = db.prepare(`SELECT summary, evidence FROM events WHERE task_id=? AND category='verified' ORDER BY rowid DESC LIMIT 5`).all(task);
+      const dismissed = db.prepare(`SELECT summary, result FROM events WHERE task_id=? AND category='child_dismissed' ORDER BY rowid DESC LIMIT 4`).all(task);
       const childResults = db.prepare(`SELECT title,result FROM tasks WHERE parent_task_id=?
         AND parent_step_id IN (SELECT id FROM steps WHERE task_id=?) AND result IS NOT NULL ORDER BY rowid LIMIT 4`).all(task, task);
+      const verifiedFacts = verified.flatMap(v => {
+        const items = [String(v.summary).slice(0, 4000)];
+        const rawEvidence = JSON.parse(String(v.evidence ?? '[]')) as unknown[];
+        const output = Array.isArray(rawEvidence) ? rawEvidence.filter((e): e is string => typeof e === 'string' && Boolean(e.trim())).join('\n') : '';
+        if (output) items.push(`Verified output: ${output.slice(0, 4000)}`);
+        return items;
+      });
       const facts = [...input.acceptance_criteria.slice(0, 16).map(value => `Acceptance: ${value}`.slice(0, 16000)),
         ...childResults.map(v => `Child result from ${String(v.title).slice(0, 160)}: ${String(v.result).slice(0, 3000)}`),
-        ...verified.map(v => String(v.summary).slice(0, 4000)),
-        ...previous.reverse().map(v => `Prior ${v.role} opinion: ${String(v.result).slice(0, 4000)}`)];
+        ...dismissed.map(d => `Child dismissed: ${String(d.summary).slice(0, 200)} ${String(d.result).slice(0, 1000)}`),
+        ...(source.changed > 0 && input.mode === 'workspace_write'
+          ? ['Note: The isolated task checkout starts from committed HEAD; uncommitted changes in the source worktree are excluded.'] : []),
+        ...verifiedFacts,
+        ...previous.reverse().map(v => `Prior ${v.role} opinion: ${String(v.result).slice(0, 4000)}`)].slice(0, 32);
+      const structured = role === 'analysis' && (!prior || JSON.parse(String(prior.original_input)).question?.startsWith('Perform the requested analysis'));
+      let roleEvidence: string[] = [];
+      if (!structured && (!prior || !retry)) {
+        const capturedRows = db.prepare(`SELECT result FROM events WHERE task_id=? AND category='analysis_evidence' ORDER BY rowid`).all(task);
+        const allCaptured = capturedRows.flatMap(row => {
+          const parsed = JSON.parse(String(row.result)) as { evidence?: AnalysisEvidence[] };
+          return parsed.evidence ?? [];
+        });
+        if (allCaptured.length) {
+          try {
+            requireEvidenceAccess(dir, { role, model: bindings[role]?.model, provider: bindings[role]?.provider }, root, bindings[role]);
+            const reportRow = db.prepare('SELECT result FROM tasks WHERE id=?').get(task);
+            const citedRefs = new Set<string>(reportRow?.result ? (JSON.parse(String(reportRow.result)).evidence_refs ?? []) : []);
+            const prioritized = [
+              ...allCaptured.filter(item => citedRefs.has(item.ref)),
+              ...allCaptured.filter(item => !citedRefs.has(item.ref))
+            ].slice(0, 16);
+            roleEvidence = prioritized.map(item => `${item.ref} (${item.source.slice(0, 240)}): ${item.text.slice(0, 3700)}`);
+          } catch (error) {
+            if (!(error instanceof Fault) || error.code !== 'evidence_denied') throw error;
+          }
+        }
+      }
       const request: Delegate = retry && prior ? JSON.parse(String(prior.original_input)) : {
-        task_id: task, step_id: id, role, goal: input.goal, constraints: input.constraints, facts, evidence: [],
+        task_id: task, step_id: id, role, goal: input.goal, constraints: input.constraints, facts, evidence: roleEvidence,
         question: phase === 'development' ? 'Return only a Git unified diff for regular files, without Markdown fences.' : String(step.description)
       };
-      const structured = role === 'analysis' && (!prior || JSON.parse(String(prior.original_input)).question?.startsWith('Perform the requested analysis'));
       const history = structured ? db.prepare(`SELECT category,result FROM events WHERE step_id=?
         AND category IN ('analysis_evidence','analysis_child') ORDER BY rowid`).all(id)
         .map(row => ({ category: row.category, ...JSON.parse(String(row.result)) }) as
@@ -303,8 +375,16 @@ async function processTask(db: DatabaseSync, dir: string, task: string, send?: t
             setStatus(db, task, 'blocked', { code: err.code, message: err.message });
             return;
           }
-          const captured = captureAnalysisEvidence(root, response.requests.slice(0, 8), `E${evidenceRounds + 1}-`);
-          guard(captured, 'analysis.evidence', configuredSecrets(dir));
+          const captured = captureAnalysisEvidence(state.checkout ?? root, response.requests.slice(0, 12), `E${evidenceRounds + 1}-`);
+          const secrets = configuredSecrets(dir);
+          for (const item of captured) {
+            try { guard(item, 'analysis.evidence', secrets); }
+            catch (error) {
+              if (error instanceof Fault && error.code === 'sensitive_data') item.text = '[Excluded: matched configured secret policy]';
+              else throw error;
+            }
+          }
+          guard(captured, 'analysis.evidence', secrets);
           db.prepare(`INSERT INTO events(id,task_id,step_id,input_hash,category,summary,evidence,result)
             VALUES(?,?,?,?,'analysis_evidence',?,?,?)`).run(randomUUID(), task, id, fingerprint(response),
             `Captured analysis evidence, round ${evidenceRounds + 1}.`, JSON.stringify(captured.map(item => `${item.ref}: ${item.source}`)),
@@ -321,7 +401,7 @@ async function processTask(db: DatabaseSync, dir: string, task: string, send?: t
           });
         }
       }
-      db.prepare('UPDATE automation SET retry_call=NULL WHERE task_id=?').run(task);
+      db.prepare('UPDATE automation SET retry_call=NULL,retry_count=0 WHERE task_id=?').run(task);
       continue;
     }
     if (step.status === 'claimed') {
@@ -360,24 +440,29 @@ async function processTask(db: DatabaseSync, dir: string, task: string, send?: t
   }
 }
 
-export async function runOne(db: DatabaseSync, dir: string, send?: typeof fetch) {
+export async function runOne(db: DatabaseSync, dir: string, send?: typeof fetch, shouldStop?: () => boolean) {
   const task = transaction(db, () => {
     const interrupted = db.prepare("SELECT task_id,owner,claimed_at FROM automation WHERE status='running'").all();
     for (const row of interrupted) {
-      if (effectiveStatus({ status: 'running', owner: row.owner, started: row.claimed_at }) === 'unknown')
+      if (effectiveStatus({ status: 'running', owner: row.owner, started: row.claimed_at }) === 'unknown'
+        || !ownerAlive(db, Number(row.owner), Number(row.claimed_at ?? 0)))
         db.prepare("UPDATE automation SET status='queued',owner=NULL,claimed_at=NULL WHERE task_id=?").run(row.task_id);
     }
+    if (shouldStop?.()) return null;
     const next = db.prepare(`SELECT a.task_id FROM automation a WHERE a.status='queued'
       AND (a.next_retry_at IS NULL OR a.next_retry_at<=?)
       AND NOT EXISTS (SELECT 1 FROM tasks t JOIN automation c ON c.task_id=t.id
-        WHERE t.parent_task_id=a.task_id AND c.status!='done')
+        WHERE t.parent_task_id=a.task_id AND c.status!='done'
+          AND NOT (c.status='failed' AND EXISTS (
+            SELECT 1 FROM events e WHERE e.task_id=a.task_id AND e.category='child_dismissed' AND e.idempotency_key='dismiss:' || t.id
+          )))
       ORDER BY a.rowid LIMIT 1`).get(Date.now());
     if (!next) return null;
     db.prepare("UPDATE automation SET status='running',owner=?,claimed_at=?,next_retry_at=NULL,blocker=NULL WHERE task_id=?").run(process.pid, Date.now(), next.task_id);
     return String(next.task_id);
   });
   if (!task) return false;
-  try { await processTask(db, dir, task, send); }
+  try { await processTask(db, dir, task, send, shouldStop); }
   catch (err) {
     const known = err instanceof Fault;
     setStatus(db, task, 'failed', { code: known ? err.code : 'worker_error', message: known ? err.message : 'Worker failed. Inspect the task and its checkout.' });

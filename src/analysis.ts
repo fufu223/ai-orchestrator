@@ -24,10 +24,14 @@ const maxWalkEntries = 12_000;
 const maxSearchDepth = 8;
 const credentialName = /(?:^|[._-])(?:env(?:\.|$)|secret|credential|credentials|password|passwd|token|api[-_]?key)(?:[._-]|$)/i;
 const textExtensions = new Set([
-  '.c', '.cc', '.cfg', '.conf', '.cpp', '.cs', '.css', '.csv', '.go', '.h', '.hpp', '.html', '.ini', '.java',
-  '.js', '.json', '.jsx', '.md', '.mjs', '.php', '.properties', '.py', '.rb', '.rs', '.scss', '.sh', '.sql', '.svg',
-  '.toml', '.ts', '.tsx', '.txt', '.vue', '.xml', '.yaml', '.yml', '.mdx', '.gradle', '.ps1'
+  '.c', '.cc', '.cfg', '.cjs', '.conf', '.cpp', '.cs', '.css', '.csv', '.cts', '.dart', '.dockerfile', '.go', '.gql',
+  '.graphql', '.h', '.hcl', '.hpp', '.html', '.ini', '.java', '.js', '.json', '.jsx', '.kt', '.kts', '.lua', '.md',
+  '.mjs', '.mts', '.php', '.properties', '.proto', '.py', '.rb', '.rs', '.scss', '.sh', '.sql', '.svelte', '.svg',
+  '.swift', '.tf', '.toml', '.ts', '.tsx', '.txt', '.vue', '.xml', '.yaml', '.yml', '.mdx', '.gradle', '.ps1', '.bat',
+  '.cmd', '.astro'
 ]);
+const textFilenames = new Set(['dockerfile', 'makefile', 'procfile', 'justfile', 'license', 'readme', 'changelog', 'gemfile', 'rakefile']);
+const skippedDirs = new Set(['node_modules', 'dist', 'build', 'out', 'coverage', 'target', 'vendor', '__pycache__', 'venv']);
 
 export const analysisQuestion = [
   'Perform the requested analysis and give a concrete conclusion. A plan or a restatement is incomplete.',
@@ -232,7 +236,7 @@ function walkFiles(root: string, scope: string[], depth = 0, counter = { count: 
       const entry = directory.readSync();
       if (!entry) break;
       counter.count++;
-      if (safeSegment(entry.name) && !entry.isSymbolicLink()) entries.push(entry);
+      if (safeSegment(entry.name) && !entry.isSymbolicLink() && !(entry.isDirectory() && skippedDirs.has(entry.name.toLowerCase()))) entries.push(entry);
     }
   } catch { return []; }
   finally { directory?.closeSync(); }
@@ -247,6 +251,7 @@ function walkFiles(root: string, scope: string[], depth = 0, counter = { count: 
 
 function textPath(path: string): boolean {
   const name = path.slice(path.lastIndexOf('/') + 1);
+  if (textFilenames.has(name.toLowerCase())) return true;
   const dot = name.lastIndexOf('.');
   return dot > 0 && textExtensions.has(name.slice(dot).toLowerCase());
 }
@@ -256,8 +261,8 @@ function textPath(path: string): boolean {
  * before including returned evidence in any outbound model request.
  */
 export function captureAnalysisEvidence(root: string, requests: AnalysisEvidenceRequest[], refPrefix: string): AnalysisEvidence[] {
-  if (!Array.isArray(requests) || requests.length > maxRequests) invalid('Too many evidence requests.');
-  if (typeof refPrefix !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/.test(refPrefix)) invalid('Invalid evidence reference prefix.');
+  if (!Array.isArray(requests) || requests.length > maxRequests) throw invalid('Too many evidence requests.');
+  if (typeof refPrefix !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/.test(refPrefix)) throw invalid('Invalid evidence reference prefix.');
   const base = safeRoot(root);
   const output: AnalysisEvidence[] = [];
   let totalChars = 0;
@@ -274,16 +279,34 @@ export function captureAnalysisEvidence(root: string, requests: AnalysisEvidence
     if (totalChars >= maxTotalEvidenceChars) break;
     if (request.kind === 'read_file') {
       const parts = validateRelative(request.path);
-      const entry = safeEntry(base, parts, true);
-      if (!textPath(entry.relativePath)) evidenceFault('Only recognized text source files can be read for analysis evidence.');
-      const text = readSafeText(entry.absolute);
-      if (text === null) continue;
-      const lines = text.split(/\r?\n/);
-      const start = Math.max(1, request.start_line ?? 1);
-      const end = Math.min(lines.length, request.end_line ?? Math.min(lines.length, start + 199), start + 199);
-      if (start > lines.length) continue;
-      const excerpt = lines.slice(start - 1, end).map((line, index) => `${start + index}: ${line}`).join('\n');
-      append(`${entry.relativePath}:${start}-${end}`, excerpt);
+      try {
+        const entry = safeEntry(base, parts, true);
+        if (!textPath(entry.relativePath)) {
+          append(entry.relativePath, '[Unavailable: only recognized text source files can be read for analysis evidence.]');
+          continue;
+        }
+        const text = readSafeText(entry.absolute);
+        if (text === null) {
+          append(entry.relativePath, '[Unavailable: file is empty, binary, or exceeds the size limit.]');
+          continue;
+        }
+        const lines = text.split(/\r?\n/);
+        const start = Math.max(1, request.start_line ?? 1);
+        const end = Math.min(lines.length, request.end_line ?? Math.min(lines.length, start + 199), start + 199);
+        if (start > lines.length) {
+          append(`${entry.relativePath}:${start}`, `[Unavailable: file has only ${lines.length} lines.]`);
+          continue;
+        }
+        const excerpt = lines.slice(start - 1, end).map((line, index) => `${start + index}: ${line}`).join('\n');
+        append(`${entry.relativePath}:${start}-${end}`, excerpt);
+      } catch (error) {
+        if (error instanceof Fault && error.code === 'analysis_evidence_denied'
+          && !/symbolic|escapes|link or alias/i.test(error.message)) {
+          append(parts.join('/'), `[Unavailable: ${error.message}]`);
+          continue;
+        }
+        throw error;
+      }
       continue;
     }
     const scopeParts = request.path === undefined || request.path === '.' ? [] : validateRelative(request.path);
@@ -296,22 +319,27 @@ export function captureAnalysisEvidence(root: string, requests: AnalysisEvidence
     let checked = 0;
     for (const path of files) {
       if (matches >= limit || totalChars >= maxTotalEvidenceChars || ++checked > 128) break;
-      const entry = safeEntry(base, validateRelative(path), true);
-      if (request.kind === 'search_files') {
-        matches++;
-        append(entry.relativePath, entry.relativePath);
-        continue;
-      }
-      const text = readSafeText(entry.absolute);
-      if (text === null) continue;
-      const lines = text.split(/\r?\n/);
-      const found: string[] = [];
-      for (let i = 0; i < lines.length && found.length < 20; i++) {
-        if (lines[i]!.toLocaleLowerCase().includes(request.query.toLocaleLowerCase())) found.push(`${i + 1}: ${lines[i]!.slice(0, 1_000)}`);
-      }
-      if (found.length) {
-        matches++;
-        append(entry.relativePath, found.join('\n'));
+      try {
+        const entry = safeEntry(base, validateRelative(path), true);
+        if (request.kind === 'search_files') {
+          matches++;
+          append(entry.relativePath, entry.relativePath);
+          continue;
+        }
+        const text = readSafeText(entry.absolute);
+        if (text === null) continue;
+        const lines = text.split(/\r?\n/);
+        const found: string[] = [];
+        for (let i = 0; i < lines.length && found.length < 20; i++) {
+          if (lines[i]!.toLocaleLowerCase().includes(request.query.toLocaleLowerCase())) found.push(`${i + 1}: ${lines[i]!.slice(0, 1_000)}`);
+        }
+        if (found.length) {
+          matches++;
+          append(entry.relativePath, found.join('\n'));
+        }
+      } catch (error) {
+        if (error instanceof Fault && error.code === 'analysis_evidence_denied') continue;
+        throw error;
       }
     }
   }

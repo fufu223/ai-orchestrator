@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { isAbsolute, join, normalize } from 'node:path';
 import { z } from 'zod';
 import { readConfig, resolveProfile, routerConfig, routerKey } from './catalog.js';
 import { role, type Binding, type Role } from './contract.js';
@@ -53,10 +53,16 @@ const container = z.strictObject({ docker: z.string().refine(isAbsolute), image:
 const runnerConfig = z.strictObject({ check: command.optional(), test: container.optional() });
 export type LocalCommand = z.output<typeof command> | z.output<typeof container>;
 
+const comparable = (v: string) => process.platform === 'win32' ? normalize(v).toLowerCase() : normalize(v);
+
 export function checkRunner(dir: string, root: string, type: 'check' | 'test') {
   const path = join(dir, 'runners.json');
   try {
-    const parsed = runnerConfig.parse(readObject(path)[root]);
+    const entries = readObject(path);
+    const target = comparable(root);
+    const raw = Object.hasOwn(entries, root) ? entries[root]
+      : Object.entries(entries).find(([key]) => comparable(key) === target)?.[1];
+    const parsed = runnerConfig.parse(raw);
     if (parsed[type]) return { command: parsed[type] };
   } catch { /* Report a concrete setup location for missing or invalid entries. */ }
   return { issue: { path, field: `${root}.${type}`, message: type === 'test'

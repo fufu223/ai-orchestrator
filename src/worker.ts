@@ -12,9 +12,9 @@ async function main() {
   for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, () => { stopping = true; });
   try {
     stopHeartbeat = startWorkerHeartbeat(db);
-    if (process.argv.includes('--once')) { await runOne(db, dir); return; }
+    if (process.argv.includes('--once')) { await runOne(db, dir, undefined, () => stopping); return; }
     process.stdout.write(`AI Orchestrator worker ready (${dir}).\n`);
-    while (!stopping) if (!(await runOne(db, dir))) await delay(500);
+    while (!stopping) if (!(await runOne(db, dir, undefined, () => stopping))) await delay(500);
   } finally {
     try { stopHeartbeat?.(); }
     finally { db.close(); }

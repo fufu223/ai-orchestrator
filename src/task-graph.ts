@@ -26,7 +26,10 @@ export function parentFor(db: DatabaseSync, parent: string, step: string, source
 export function unfinishedChild(db: DatabaseSync, id: string) {
   const row = db.prepare(`SELECT t.id,a.status,a.blocker FROM tasks t JOIN automation a ON a.task_id=t.id
     WHERE t.parent_task_id=? AND a.status!='done'
-    ORDER BY CASE a.status WHEN 'failed' THEN 0 WHEN 'blocked' THEN 1 ELSE 2 END,t.rowid LIMIT 1`).get(id);
+      AND NOT (a.status='failed' AND EXISTS (
+        SELECT 1 FROM events e WHERE e.task_id=? AND e.category='child_dismissed' AND e.idempotency_key='dismiss:' || t.id
+      ))
+    ORDER BY CASE a.status WHEN 'failed' THEN 0 WHEN 'blocked' THEN 1 ELSE 2 END,t.rowid LIMIT 1`).get(id, id);
   return row ? { id: String(row.id), status: String(row.status), blocker: row.blocker ? JSON.parse(String(row.blocker)) : null } : null;
 }
 

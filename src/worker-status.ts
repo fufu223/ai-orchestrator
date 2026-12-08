@@ -31,6 +31,15 @@ function processAlive(pid: number) {
   catch (error) { return (error as NodeJS.ErrnoException).code === 'EPERM'; }
 }
 
+/** Check worker heartbeat records first so recycled OS PIDs do not masquerade as live owners. */
+export function ownerAlive(db: DatabaseSync, pid: number, claimedAt: number, now = Date.now()): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  const row = db.prepare(`SELECT stopped_at, heartbeat_at FROM workers
+    WHERE host=? AND pid=? AND started_at<=? ORDER BY started_at DESC LIMIT 1`).get(hostname(), pid, claimedAt + 2000);
+  if (row && (row.stopped_at !== null || Number(row.heartbeat_at) < now - heartbeatExpiry)) return false;
+  return processAlive(pid);
+}
+
 /** A fresh heartbeat and live local process are both required; old instances cannot imply readiness. */
 export function workerStatus(db: DatabaseSync, now = Date.now()) {
   const online = db.prepare(`SELECT pid,started_at,heartbeat_at,node_version FROM workers

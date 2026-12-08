@@ -93,6 +93,7 @@ export function callView(row: Row) {
   return { call_id: row.id, task_id: row.task_id, step_id: row.step_id, status, attempt_no: row.attempt_no,
     retry_of_call_id: row.retry_of_call_id, role: row.role, endpoint: row.endpoint, model: row.model,
     goal: row.summary, result: row.result, elapsed_ms: row.elapsed_ms, usage: JSON.parse(String(row.usage ?? 'null')),
+    progress_state: row.progress_state ?? null, last_progress_at: row.last_progress_at ?? null,
     diagnostic: row.diagnostic ? JSON.parse(String(row.diagnostic)) : null,
     retry_input: status === 'unknown' ? JSON.parse(String(row.original_input)) : null,
     notice: status === 'unknown' ? 'Upstream may have billed this call. Ask the user before retrying this call ID.' : null };

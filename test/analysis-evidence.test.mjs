@@ -55,3 +55,32 @@ test('root normalization leaves unsafe paths, limits, and read_file validation i
       error => error.code === 'analysis_result_invalid');
   }
 });
+
+test('captureAnalysisEvidence validates request bounds, skips build dirs, and tolerates single-file issues', () => {
+  withTree(root => {
+    mkdirSync(join(root, 'node_modules', 'pkg'), { recursive: true });
+    mkdirSync(join(root, 'dist'), { recursive: true });
+    writeFileSync(join(root, 'node_modules', 'pkg', 'index.ts'), 'export const marker = "root-scope-evidence";\n');
+    writeFileSync(join(root, 'dist', 'bundle.js'), 'export const marker = "root-scope-evidence";\n');
+    writeFileSync(join(root, 'src', 'config-sample.ts'), 'export const leaked = "api_key=fixture_secret_99999";\n');
+    writeFileSync(join(root, 'Dockerfile'), 'FROM node:24-alpine\n');
+
+    const tooMany = Array.from({ length: 13 }, () => ({ kind: 'read_file', path: 'src/example.ts' }));
+    assert.throws(() => captureAnalysisEvidence(root, tooMany, 'E1-'), error => error.code === 'analysis_result_invalid');
+    assert.throws(() => captureAnalysisEvidence(root, [{ kind: 'read_file', path: 'src/example.ts' }], 'bad prefix'),
+      error => error.code === 'analysis_result_invalid');
+
+    const search = captureAnalysisEvidence(root, [{ kind: 'search_text', query: 'root-scope-evidence', path: '.' }], 'E1-');
+    assert.deepEqual(search.map(item => item.source), ['src/example.ts']);
+
+    const reads = captureAnalysisEvidence(root, [
+      { kind: 'read_file', path: 'Dockerfile' },
+      { kind: 'read_file', path: 'src/missing.ts' },
+      { kind: 'read_file', path: 'src/config-sample.ts' }
+    ], 'E2-');
+    assert.equal(reads.length, 3);
+    assert.match(reads[0].text, /FROM node:24-alpine/);
+    assert.match(reads[1].text, /^\[Unavailable:/);
+    assert.match(reads[2].text, /^\[Unavailable:/);
+  });
+});

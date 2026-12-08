@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import type { AddressInfo } from 'node:net';
 import type { DatabaseSync } from 'node:sqlite';
 import { ZodError } from 'zod';
-import { configuredSecrets, listProviders, listRoleModels, listRouterSettings, saveProvider, saveRoleModels, saveRouterSettings } from '../catalog.js';
+import { configuredSecrets, deleteProvider, listProviders, listRoleModels, listRouterSettings, saveProvider, saveRoleModels, saveRouterSettings } from '../catalog.js';
 import { resolveTask } from '../automation.js';
 import { resolve as taskResolution } from '../contract.js';
 import { Fault, redact } from '../protection.js';
@@ -146,6 +146,29 @@ export async function startWebServer(db: DatabaseSync, dir: string, options: Web
             : error.code === 'payload_too_large' ? 413 : error.code === 'probe_timeout' ? 504
               : ['probe_upstream', 'probe_response', 'probe_network'].includes(error.code) ? 502 : 400;
           sendError(res, status, error.code, error.code === 'sensitive_data' ? '模型设置中不能包含凭据。' : error.message);
+        } else throw error;
+      }
+      return;
+    }
+    const deleteProviderMatch = /^\/api\/settings\/providers\/([^/]+)$/.exec(path);
+    if (req.method === 'DELETE' && deleteProviderMatch) {
+      if (req.headers.origin !== `http://${authority}`) {
+        sendError(res, 403, 'invalid_origin', '请在本机监控页面中删除供应商。');
+        return;
+      }
+      if (req.headers['content-type']?.split(';')[0]?.trim().toLowerCase() !== 'application/json') {
+        sendError(res, 415, 'unsupported_media_type', '删除供应商请求必须使用 JSON。');
+        return;
+      }
+      try {
+        const id = decodeURIComponent(deleteProviderMatch[1]!);
+        const body = await readSettingsBody(req);
+        sendJson(res, 200, deleteProvider(dir, id, body), redactor(dir));
+      } catch (error) {
+        if (error instanceof ZodError) sendError(res, 400, 'invalid_settings', '请检查删除请求参数。');
+        else if (error instanceof Fault) {
+          const status = error.code === 'not_found' ? 404 : error.code === 'stale_settings' ? 409 : error.code === 'payload_too_large' ? 413 : 400;
+          sendError(res, status, error.code, error.message);
         } else throw error;
       }
       return;

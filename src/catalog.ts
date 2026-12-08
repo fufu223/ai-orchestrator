@@ -10,9 +10,14 @@ import { authModes, endpointModes, protocols, validateEndpoint } from './model-e
 const name = z.string().trim().min(1).max(160);
 const providerName = name.regex(/^[\p{L}\p{N}_.-]+$/u);
 export const envName = z.string().regex(/^[A-Z_][A-Z0-9_]*$/);
+const streamMode = z.boolean();
+const idleTimeout = z.number().int().min(5_000).max(600_000);
+const requestTimeout = z.number().int().min(45_000).max(1_800_000);
 const connection = z.strictObject({
   base_url: z.url(), api_key: z.union([z.literal(''), z.string().trim().min(6)]).optional(), key_env: envName.optional(),
   evidence_worktrees: z.array(z.string()).default([]),
+  stream: streamMode.default(false), idle_timeout_ms: idleTimeout.default(45_000),
+  request_timeout_ms: requestTimeout.default(180_000),
   protocol: z.enum(protocols).default('openai_chat'), auth: z.enum(authModes).default('auto'),
   endpoint_mode: z.enum(endpointModes).default('base')
 });
@@ -126,6 +131,7 @@ export function resolveProfile(dir: string, input: Pick<Delegate, 'role' | 'prov
   const finish = (profile: Connection, selected: Binding, model: string, selectors: Pick<Delegate, 'provider' | 'model'>) => ({
     model, alias: selected.provider, binding: selected, selectors, base_url: profile.base_url,
     endpointMode: profile.endpoint_mode, protocol: profile.protocol, auth: profile.auth,
+    stream: profile.stream, idleTimeoutMs: profile.idle_timeout_ms, requestTimeoutMs: profile.request_timeout_ms,
     keyEnv: profile.key_env ?? 'local-config', apiKey: keyFor(profile), evidence_worktrees: profile.evidence_worktrees,
     secrets: [...configuredSecrets(dir), keyFor(profile) ?? '']
   });
@@ -308,14 +314,20 @@ const providerUpdate = z.strictObject({
     label: name, base_url: z.string().trim().min(1).max(2048), protocol: z.enum(protocols),
     auth: z.enum(authModes).default('auto'), endpoint_mode: z.enum(endpointModes).default('base'),
     api_key: z.string().trim().min(6).max(4096).regex(/^[\x21-\x7e]+$/).optional(), key_env: envName.max(120).optional(),
+    evidence_worktrees: z.array(z.string().trim().min(1).max(2048)).max(50).optional(),
+    stream: streamMode.optional(), idle_timeout_ms: idleTimeout.optional(), request_timeout_ms: requestTimeout.optional(),
     models: z.array(z.strictObject({ alias: name, id: z.string().trim().min(1).max(200) })).min(1).max(50)
   })
 });
+
+const providerDelete = z.strictObject({ revision: z.string().regex(/^[0-9a-f]{64}$/) });
 
 function providerSettingsView(settings: Settings, revision: string) {
   return { revision, providers: Object.entries(settings.providers).map(([id, provider]) => ({
     id, label: provider.label ?? id, base_url: provider.base_url, protocol: provider.protocol, auth: provider.auth,
     endpoint_mode: provider.endpoint_mode, has_api_key: Boolean(provider.api_key), key_env: provider.key_env ?? null,
+    evidence_worktrees: provider.evidence_worktrees,
+    stream: provider.stream, idle_timeout_ms: provider.idle_timeout_ms, request_timeout_ms: provider.request_timeout_ms,
     models: Object.entries(provider.models).map(([alias, id]) => ({ alias, id }))
   })) };
 }
@@ -340,7 +352,7 @@ export function saveProvider(dir: string, body: unknown) {
   const input = providerUpdate.parse(body);
   const { config, settings, revision } = readModelSettings(dir);
   if (input.revision !== revision) throw staleSettings();
-  const { api_key, key_env, models, ...fields } = input.provider;
+  const { api_key, key_env, evidence_worktrees, models, stream, idle_timeout_ms, request_timeout_ms, ...fields } = input.provider;
   const previous = Object.hasOwn(settings.providers, input.id) ? settings.providers[input.id] : undefined;
   const modelMap = Object.fromEntries(models.map(({ alias, id }) => [alias, id]));
   if (Object.keys(modelMap).length !== models.length) throw new Fault('duplicate_model', '同一供应商内的模型别名不能重复。');
@@ -352,7 +364,7 @@ export function saveProvider(dir: string, body: unknown) {
     throw new Fault('key_required', '请求地址已修改，请重新填写 API Key。');
   const literal = useKey ? api_key ?? previous?.api_key : undefined;
   if (fields.auth !== 'none' && !literal && !key_env) throw new Fault('key_required', '请填写 API Key 或环境变量名，或选择无需认证。');
-  guard([input.id, Object.values(fields), modelMap, Object.keys(modelMap)], 'provider', [...configuredSecrets(dir), literal ?? '', key_env ? process.env[key_env] ?? '' : '']);
+  guard([input.id, Object.values(fields), evidence_worktrees ?? [], modelMap, Object.keys(modelMap)], 'provider', [...configuredSecrets(dir), literal ?? '', key_env ? process.env[key_env] ?? '' : '']);
   const references = [settings.default, ...Object.values(settings.roles).filter(ref => typeof ref === 'string')]
     .flatMap(ref => splitDefault(ref) ?? []);
   references.push(...Object.values(settings.role_models).filter(ref => ref.kind === 'catalog'));
@@ -360,10 +372,30 @@ export function saveProvider(dir: string, body: unknown) {
     if (provider === input.id && previous && Object.hasOwn(previous.models, model) && !Object.hasOwn(modelMap, model))
       throw new Fault('model_in_use', '模型已被角色或默认配置使用，请先更换绑定。');
   }
-  const next = { ...fields, api_key: literal, key_env: fields.auth === 'none' ? undefined : key_env,
-    ...(previous && Object.hasOwn((config.providers as object), input.id)
-      ? { evidence_worktrees: previous.evidence_worktrees } : {}), models: modelMap };
+  const next = { ...fields, stream: stream ?? previous?.stream, idle_timeout_ms: idle_timeout_ms ?? previous?.idle_timeout_ms,
+    request_timeout_ms: request_timeout_ms ?? previous?.request_timeout_ms, api_key: literal, key_env: fields.auth === 'none' ? undefined : key_env,
+    ...(evidence_worktrees !== undefined ? { evidence_worktrees }
+      : previous && Object.hasOwn((config.providers as object), input.id)
+        ? { evidence_worktrees: previous.evidence_worktrees } : {}), models: modelMap };
   const updated = { ...config, providers: { ...(config.providers as Record<string, unknown> | undefined), [input.id]: next } };
+  const result = parseSettings(updated);
+  return providerSettingsView(result, writeSettings(dir, updated, revision));
+}
+
+export function deleteProvider(dir: string, id: string, body: unknown) {
+  const input = providerDelete.parse(body);
+  if (['__proto__', 'constructor', 'prototype'].includes(id)) throw new Fault('invalid_provider', '请选择其他供应商标识。');
+  const { config, settings, revision } = readModelSettings(dir);
+  if (input.revision !== revision) throw staleSettings();
+  if (!Object.hasOwn(settings.providers, id)) throw new Fault('not_found', '找不到该供应商。');
+  const references = [settings.default, ...Object.values(settings.roles).filter(ref => typeof ref === 'string')]
+    .flatMap(ref => splitDefault(ref) ?? []);
+  references.push(...Object.values(settings.role_models).filter(ref => ref.kind === 'catalog'));
+  if (references.some(ref => ref.provider === id))
+    throw new Fault('provider_in_use', '供应商已被角色或默认配置使用，请先更换绑定。');
+  const nextProviders = { ...(config.providers as Record<string, unknown> | undefined) };
+  delete nextProviders[id];
+  const updated = { ...config, providers: nextProviders };
   const result = parseSettings(updated);
   return providerSettingsView(result, writeSettings(dir, updated, revision));
 }

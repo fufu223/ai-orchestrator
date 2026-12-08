@@ -5,7 +5,9 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkRole, checkRouter, rolesInOrder } from './auto-config.js';
 import { configHome, defaultRouter, listRouterSettings, readConfig, saveRouterSettings } from './catalog.js';
+import { openStore } from './database.js';
 import { Fault } from './protection.js';
+import { removeCheckout } from './runner.js';
 
 const dir = configHome();
 const configFile = join(dir, 'config.json');
@@ -81,10 +83,29 @@ function install() {
   }
 }
 
+function pruneCheckouts() {
+  const db = openStore(dir);
+  try {
+    const rows = db.prepare(`SELECT a.checkout, json_extract(t.snapshot,'$.root') AS root
+      FROM automation a JOIN tasks t ON t.id=a.task_id
+      WHERE a.checkout IS NOT NULL AND a.status IN ('done','failed')`).all() as { checkout: string; root: string }[];
+    let removed = 0;
+    for (const row of rows) {
+      try { if (removeCheckout(dir, String(row.root ?? ''), String(row.checkout))) removed++; }
+      catch { /* Skip checkouts that cannot be verified or are locked. */ }
+    }
+    console.log(`Pruned ${removed} completed or failed task checkout(s).`);
+  } finally { db.close(); }
+}
+
 function main() {
   const [command, ...args] = process.argv.slice(2);
   if (command === 'connection' && !args.length) {
     console.log(JSON.stringify(connection(), null, 2));
+    return;
+  }
+  if (command === 'prune-checkouts' && !args.length) {
+    pruneCheckouts();
     return;
   }
   if (command === 'import-router-key' && (args.length === 0 || (args.length === 2 && args[0] === '--proxy'))) {
@@ -92,7 +113,7 @@ function main() {
     return;
   }
   if (!['install', 'configure', 'check'].includes(command))
-    throw new Fault('usage', 'Use npm run setup -- install|configure|check|connection|import-router-key [--proxy <url>].');
+    throw new Fault('usage', 'Use npm run setup -- install|configure|check|connection|prune-checkouts|import-router-key [--proxy <url>].');
   let skip = false;
   let legacyWorktree = false;
   for (let i = 0; i < args.length; i++) {

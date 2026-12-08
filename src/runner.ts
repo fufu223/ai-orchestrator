@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { LocalCommand } from './auto-config.js';
 import { Fault, guard } from './protection.js';
@@ -33,8 +33,30 @@ export function createCheckout(dir: string, tree: ReturnType<typeof snapshot>, t
   } catch { throw new Fault('checkout_failed', 'Could not prepare a clean detached checkout from the submitted commit.'); }
 }
 
+function stripPatchFence(draft: string): string {
+  const normalized = draft.replace(/\r\n/g, '\n').trim();
+  const fenced = /^```(?:diff|patch)?[ \t]*\n([\s\S]*?)\n```[ \t]*$/.exec(normalized);
+  return (fenced ? fenced[1]! : normalized).trimEnd() + '\n';
+}
+
+export function removeCheckout(dir: string, sourceRoot: string, checkoutPath: string): boolean {
+  const parent = join(dir, 'checkouts');
+  if (!existsSync(parent) || !existsSync(checkoutPath)) return false;
+  const checkoutsRoot = realpathSync.native(parent);
+  const target = resolve(checkoutPath);
+  const rel = relative(checkoutsRoot, target);
+  if (!rel || isAbsolute(rel) || rel === '..' || rel.startsWith(`..${sep}`))
+    throw new Fault('checkout_path', 'Refusing to remove a directory outside AI_ORCHESTRATOR_HOME/checkouts.');
+  try { git(sourceRoot, ['worktree', 'remove', '--force', target]); }
+  catch {
+    rmSync(target, { recursive: true, force: true });
+    try { git(sourceRoot, ['worktree', 'prune']); } catch { /* Source worktree may no longer exist. */ }
+  }
+  return !existsSync(target);
+}
+
 export function applyPatch(root: string, draft: string) {
-  const patch = draft.replace(/\r\n/g, '\n').trimEnd() + '\n';
+  const patch = stripPatchFence(draft);
   if (!patch.startsWith('diff --git ') || /^GIT binary patch$|^Binary files |^(?:old mode|new mode|new file mode|deleted file mode) (?!100(?:644|755)$)|^index [0-9a-f]+\.\.[0-9a-f]+ (?!100(?:644|755)$)/m.test(patch))
     throw new Fault('invalid_patch', 'The model must return a Git unified diff for regular text files.');
   try {
@@ -61,10 +83,19 @@ export function applyPatch(root: string, draft: string) {
 }
 
 export function writeDraft(root: string, draft: string) {
-  const file = resolve(root, 'AI-ORCHESTRATOR-NOTES.md');
-  try { writeFileSync(file, draft + '\n', { flag: 'wx' }); }
-  catch { throw new Fault('document_write_failed', 'Could not create AI-ORCHESTRATOR-NOTES.md in the task checkout.'); }
-  return 'Wrote the documentation draft to AI-ORCHESTRATOR-NOTES.md in the task worktree.';
+  if (stripPatchFence(draft).startsWith('diff --git ')) return applyPatch(root, draft);
+  const create = (name: string) => {
+    writeFileSync(resolve(root, name), draft + '\n', { flag: 'wx' });
+    return `Wrote the documentation draft to ${name} in the task worktree.`;
+  };
+  try { return create('AI-ORCHESTRATOR-NOTES.md'); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+      try { return create(`AI-ORCHESTRATOR-NOTES-${randomUUID().slice(0, 8)}.md`); }
+      catch { /* Fall through to Fault. */ }
+    }
+    throw new Fault('document_write_failed', 'Could not create AI-ORCHESTRATOR-NOTES.md in the task checkout.');
+  }
 }
 
 export function changeSummary(root: string) {

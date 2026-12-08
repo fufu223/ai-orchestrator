@@ -16,7 +16,7 @@ const PHASE_DESCRIPTIONS = {
 };
 const ROLE_LABELS = { router: 'JEV', analysis: '分析', development: '开发', testing: '测试', documentation: '文档', review: '审查' };
 const STATUS_LABELS = { queued: '排队中', running: '执行中', blocked: '阻塞', failed: '失败', done: '已完成', open: '进行中', waiting: '等待中', retry_waiting: '等待重试', waiting_on_child: '等待子任务', unknown: '结果未知' };
-const CATEGORY_LABELS = { verified: '已验证', observation: '观察', decision: '决策', open_question: '待确认', retry_authorized: '重试授权', user_approval: '用户授权', retry_scheduled: '已安排重试', analysis_evidence: '分析取证', analysis_result: '分析结论' };
+const CATEGORY_LABELS = { verified: '已验证', observation: '观察', decision: '决策', open_question: '待确认', retry_authorized: '重试授权', user_approval: '用户授权', retry_scheduled: '已安排重试', analysis_evidence: '分析取证', analysis_result: '分析结论', child_dismissed: '忽略失败子任务' };
 const MODE_LABELS = { workspace_write: '自动 · 可写工作树', read_only: '自动 · 只读' };
 
 const ICON_COPY = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
@@ -299,8 +299,9 @@ const TASK_PROBLEMS = {
   checkout_path: ['编排器数据目录位于源工作树内，无法创建隔离检出目录。', '将编排器数据目录设在源工作树之外。'],
   local_execution_interrupted: ['执行器在本地阶段结束前退出。', '检查原任务的检出目录和已执行的步骤。'],
   worker_error: ['执行器异常退出，当前记录没有更具体的原因。', '检查执行器日志和任务检出目录。'],
-  child_blocked: ['此任务依赖的子任务已失败或阻塞。', '打开关联子任务查看原因。'],
-  waiting_on_child: ['正在等待必需的子任务完成。', '可打开关联子任务查看进度。']
+  child_blocked: ['此任务依赖的子任务已失败或阻塞。', '打开关联子任务查看原因；若子任务已失败，可忽略并继续父任务或取消任务。'],
+  waiting_on_child: ['正在等待必需的子任务完成。', '可打开关联子任务查看进度。'],
+  cancelled: ['任务已由用户取消。', '如需重新执行，可提交新任务。']
 };
 
 function taskProblem(value) {
@@ -316,6 +317,12 @@ function taskProblem(value) {
 
 function diagnosticText(diagnostic) {
   const status = diagnostic.http_status;
+  const progress = { waiting_first_response: '等待首个模型内容超过限制。', idle_timeout: '模型内容超过配置的无进展时限。',
+    stream_interrupted: '模型响应流中断，已保留当前阶段供安全恢复。', stream_incomplete: '模型响应流未完整结束，结果未提交。',
+    stream_unsupported: '供应商未返回流式响应，请核对流式配置。', stream_invalid: '供应商返回了无效的流式数据。',
+    stream_upstream: '供应商在流式响应中报告了错误。',
+    request_timeout: '模型请求达到配置的最长等待时间。' };
+  if (Object.hasOwn(progress, diagnostic.code)) return progress[diagnostic.code];
   const known = { 401: '供应商拒绝鉴权，请检查密钥。', 403: '供应商拒绝访问，请检查账号权限。',
     408: '供应商返回请求超时。', 429: '供应商限制了请求频率或额度。', 503: '供应商服务暂不可用。' };
   return `${known[status] ?? taskProblem(diagnostic)[0]}${status ? `（HTTP ${status}）` : ''}`;
@@ -369,6 +376,8 @@ function callHtml(call) {
       <span class="tag">第 ${call.attempt_no} 次</span>
       <span class="call-model">${esc(call.provider)} / ${esc(call.model)}</span></div>
     <div class="call-meta"><span>${esc(formatFull(call.started))}</span><span>${esc(duration(call.elapsed_ms))}</span>${tokens(call.usage) ? `<span>${esc(tokens(call.usage))}</span>` : ''}${call.retry_of_call_id ? '<span>重试调用</span>' : ''}</div>
+    ${call.status === 'running' && call.role !== 'router' ? `<p class="dashboard-muted">${call.progress_state === 'streaming' ? '生成中' : '等待模型响应'}</p>` : ''}
+    ${call.last_progress_at ? `<p class="dashboard-muted">最近模型进度 <time>${esc(formatFull(call.last_progress_at))}</time></p>` : ''}
     ${diag}${result}
   </div>`;
 }
@@ -410,13 +419,21 @@ function dashboardHeading(icon, label, extra = '') {
 function taskActionHtml(d) {
   const actions = d.actions;
   const blocker = actions?.blocker ?? d.blocker;
-  let action = null;
-  if (blocker?.code === 'unknown_call' && blocker.retryable && blocker.call_id) action = { type: 'retry_call', callId: blocker.call_id };
-  else if (['transient_retry', 'transient_retry_exhausted'].includes(blocker?.code) && blocker.call_id) action = { type: 'retry_now', callId: blocker.call_id };
-  else if (actions?.status === 'blocked' && ['configuration_required', 'runner_required', 'worktree_changed', 'evidence_denied'].includes(blocker?.code)) action = { type: 'resume' };
-  if (!action) return '';
-  const label = action.type === 'resume' ? '继续任务' : action.type === 'retry_now' ? '立即重试' : '确认后重试';
-  return `<button type="button" class="dashboard-action" data-task-action="${esc(action.type)}" data-call-id="${esc(action.callId ?? '')}">${label}</button>`;
+  const buttons = [];
+  let primary = null;
+  if (blocker?.code === 'unknown_call' && blocker.retryable && blocker.call_id) primary = { type: 'retry_call', callId: blocker.call_id };
+  else if (['transient_retry', 'transient_retry_exhausted'].includes(blocker?.code) && blocker.call_id) primary = { type: 'retry_now', callId: blocker.call_id };
+  else if (actions?.status === 'blocked' && (['configuration_required', 'runner_required', 'worktree_changed', 'evidence_denied'].includes(blocker?.code)
+    || (blocker?.code === 'child_blocked' && blocker?.child_status === 'failed'))) primary = { type: 'resume' };
+  if (primary) {
+    const label = primary.type === 'resume' ? '继续任务' : primary.type === 'retry_now' ? '立即重试' : '确认后重试';
+    buttons.push(`<button type="button" class="dashboard-action" data-task-action="${esc(primary.type)}" data-call-id="${esc(primary.callId ?? '')}">${label}</button>`);
+  }
+  const status = actions?.status ?? d.task?.status;
+  if (d.worker?.automatic && ['queued', 'blocked', 'retry_waiting', 'waiting_on_child', 'failed'].includes(status) && blocker?.code !== 'cancelled') {
+    buttons.push('<button type="button" class="outline-link" data-task-action="cancel">取消任务</button>');
+  }
+  return buttons.join('');
 }
 
 function graphLinksHtml(d) {
@@ -605,6 +622,13 @@ async function runTaskAction(button) {
     });
     if (!ok) return;
     body.user_authorization = ['RETRY', call_id].join(' ');
+  } else if (action === 'cancel') {
+    const ok = await openConfirmDialog({
+      title: '确认取消任务',
+      message: '取消后任务将标记为已取消，不会再被 Worker 领取执行。',
+      submitLabel: '确认取消'
+    });
+    if (!ok) return;
   }
   state.taskActionPending = id;
   button.disabled = true;
@@ -627,7 +651,7 @@ async function runTaskAction(button) {
 }
 
 function attachDetailEvents() {
-  $('[data-task-action]', detailEl)?.addEventListener('click', event => void runTaskAction(event.currentTarget));
+  detailEl.querySelectorAll('[data-task-action]').forEach(button => button.addEventListener('click', event => void runTaskAction(event.currentTarget)));
   $('#retry-detail')?.addEventListener('click', () => void loadDetail(state.selectedId));
   detailEl.querySelectorAll('[data-task-panel]').forEach(button => {
     button.addEventListener('click', () => {
@@ -710,7 +734,10 @@ function renderProviders() {
     <article class="provider-card">
       <div class="provider-card-head">
         <div class="provider-card-title"><h3>${esc(provider.label)}</h3><code>${esc(provider.id)}</code></div>
-        <button class="outline-link" type="button" data-edit-provider="${index}" aria-label="编辑 ${esc(provider.label)}">编辑</button>
+        <div class="settings-section-actions">
+          <button class="outline-link" type="button" data-edit-provider="${index}" aria-label="编辑 ${esc(provider.label)}">编辑</button>
+          <button class="outline-link" type="button" data-delete-provider="${index}" aria-label="删除 ${esc(provider.label)}">删除</button>
+        </div>
       </div>
       <p class="provider-meta">${esc(providerPresets[provider.protocol]?.label ?? provider.protocol)} · ${provider.models.length} 个模型 · ${provider.auth === 'none' ? '无认证' : provider.key_env ? `环境变量 ${esc(provider.key_env)}` : provider.has_api_key ? '已保存密钥' : '未配置密钥'}</p>
       <p class="provider-address">${esc(provider.base_url)}</p>
@@ -787,6 +814,9 @@ function openProviderEditor(provider = null) {
   $('#provider-base-url').value = provider?.base_url ?? '';
   $('#provider-key-env').value = provider?.key_env ?? '';
   $('#provider-protocol').value = provider?.protocol ?? 'openai_chat';
+  $('#provider-stream').checked = provider?.stream ?? false;
+  $('#provider-idle-timeout').value = (provider?.idle_timeout_ms ?? 45000) / 1000;
+  $('#provider-request-timeout').value = (provider?.request_timeout_ms ?? 180000) / 1000;
   $('#provider-auth').value = provider?.auth ?? 'auto';
   $('#provider-endpoint-mode').value = provider?.endpoint_mode ?? 'base';
   providerModelsEl.replaceChildren();
@@ -854,6 +884,9 @@ async function saveProvider(event) {
   }
   const provider = {
     label, base_url, protocol, auth, endpoint_mode, models,
+    stream: $('#provider-stream').checked,
+    idle_timeout_ms: Number($('#provider-idle-timeout').value) * 1000,
+    request_timeout_ms: Number($('#provider-request-timeout').value) * 1000,
     ...(key_env ? { key_env } : {}), ...(api_key ? { api_key } : {})
   };
   suppliers.busy = true;
@@ -947,12 +980,43 @@ function importProviderModel() {
   setProviderFeedback(probeFeedbackEl, `已加入 ${id}。`, 'success');
 }
 
+async function removeProvider(provider) {
+  if (!provider || suppliers.busy || settings.busy) return;
+  const ok = await openConfirmDialog({
+    title: '删除供应商',
+    message: `确定删除供应商「${provider.label}」（${provider.id}）吗？已保存的凭据也会一并移除。`,
+    submitLabel: '确认删除'
+  });
+  if (!ok) return;
+  const previousRevision = suppliers.data.revision;
+  suppliers.busy = true;
+  renderSettingsControls();
+  setProviderFeedback(providersFeedbackEl, '正在删除供应商…');
+  try {
+    suppliers.data = await api(`/api/settings/providers/${encodeURIComponent(provider.id)}`, {
+      method: 'DELETE', body: JSON.stringify({ revision: previousRevision })
+    });
+    renderProviders();
+    if (router.data?.revision === previousRevision) router.data.revision = suppliers.data.revision;
+    setProviderFeedback(providersFeedbackEl, '供应商已删除。', 'success');
+    showToast('供应商已删除。', 'success');
+    await loadSettings(true, { preserveDraft: true, expectedRevision: suppliers.data.revision });
+  } catch (error) {
+    setProviderFeedback(providersFeedbackEl, `无法删除供应商。${requestMessage(error)}`, 'error');
+  } finally {
+    suppliers.busy = false;
+    renderSettingsControls();
+  }
+}
+
 function bindProviders() {
   providerAddEl.addEventListener('click', () => openProviderEditor());
   providersReloadEl.addEventListener('click', () => void loadProviders(true));
   providersListEl.addEventListener('click', event => {
-    const button = event.target.closest('[data-edit-provider]');
-    if (button) openProviderEditor(suppliers.data.providers[Number(button.dataset.editProvider)]);
+    const edit = event.target.closest('[data-edit-provider]');
+    if (edit) { openProviderEditor(suppliers.data.providers[Number(edit.dataset.editProvider)]); return; }
+    const remove = event.target.closest('[data-delete-provider]');
+    if (remove) void removeProvider(suppliers.data.providers[Number(remove.dataset.deleteProvider)]);
   });
   providerForm.addEventListener('submit', saveProvider);
   providerConflictEl.addEventListener('click', () => void refreshProviderDraft());

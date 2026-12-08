@@ -80,6 +80,7 @@ npm.cmd run setup -- connection
 | `npm.cmd run web` | 启动只读 Web 任务监控，默认 `http://127.0.0.1:8787` |
 | `npm.cmd run setup -- install` | 注册 MCP 并生成本机配置模板 |
 | `npm.cmd run setup -- configure` / `check` | 生成或检查本机模型配置 |
+| `npm.cmd run setup -- prune-checkouts` | 清理已完成或失败任务的隔离检出目录 |
 | `npm.cmd run worker` | 启动自动工作流 Worker（`--once` 只处理一轮） |
 
 在已初始化 Git 且有初始提交的业务项目中，把[项目会话指令](examples/project-instructions.md)加入 `AGENTS.md`。重启 Codex 后，新会话即可使用注册好的工具。基础建档与恢复只需要本机 MCP，不依赖远程服务。
@@ -181,6 +182,10 @@ npm.cmd run web
 
 代理仅应用于 JEV 决策请求。角色模型、Web 读取供应商模型和连接测试均直连。使用系统级透明代理的环境由系统网络配置决定。本地验证在 `runners.json` 中以工作树绝对路径为键配置 `check`（受信任命令）与 `test`（Docker 镜像）。
 
+已有角色配置默认使用非流式响应，单次等待上限为 180 秒。支持 SSE 的供应商可在「模型设置 → 供应商」启用流式响应。流式默认在连续 45 秒没有收到正文或可识别的推理增量时超时，HTTP 响应头和保活事件不刷新计时。任务详情显示等待或生成状态，以及最近一次模型进度。`config.json` 的 `providers.<名称>` 和直连 `roles.<角色>` 支持 `stream`、`idle_timeout_ms` 和 `request_timeout_ms`，后者只应用于非流式。JEV 和连接测试各用独立的时限。
+
+超时或中断后保留调用记录和当前阶段。明确未发出或被拒绝的请求可按重试策略自动重试。可能已执行的调用继续使用针对原调用的授权恢复。供应商需要提供可查询的原请求标识和查询能力，才能直接确认上游结果。
+
 #### Windows 上的 `configuration_required` 排查
 
 角色通过 `key_env` 取密钥时，Worker 读取的是自己的进程环境。在 Windows 用户环境里新增或更新变量后，已打开的终端、桌面宿主和 Worker 可能仍保留旧环境。使用 Node 24 时，可以在启动 Worker 的同一个 PowerShell 窗口中导入已保存的变量。将变量名替换成角色配置中的 `key_env`。
@@ -222,7 +227,9 @@ npm.cmd run worker
 | `delegate_model` | 调用已配置的角色模型，证据默认不外发 | 当前可用 |
 | `resume_task` | 读取任务事实、事件、模型意见、未知调用、待办和工作树漂移 | 当前可用 |
 | `submit_task` | 提交自动任务并返回任务号与当前状态 | 当前可用 |
-| `resolve_task` | 补齐配置后恢复任务，授权未知调用 `RETRY <call_id>`，或对安全临时失败执行 `retry_now` | 当前可用 |
+| `find_tasks` | 按绝对工作树路径和关键词查找已有任务候选 | 当前可用 |
+| `continue_task` | 检查任务下一步、恢复阻塞项或接手失败的本地补丁检出目录 | 当前可用 |
+| `resolve_task` | 补齐配置或忽略失败子任务后恢复任务，授权未知调用 `RETRY <call_id>`，执行 `retry_now` 或 `cancel` | 当前可用 |
 
 ## 验证与回归
 

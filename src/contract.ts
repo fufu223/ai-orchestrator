@@ -49,9 +49,10 @@ export const submit = z.strictObject({
   mode: z.enum(['read_only', 'workspace_write']).default('read_only'), idempotency_key: key,
   retry_policy: retryPolicy.optional(), new_run: z.boolean().optional().describe('仅在用户明确要求独立新建同一任务时设为 true。'), ...childFields
 }).superRefine(childCheck);
-export const resolve = z.strictObject({ task_id: z.uuid(), action: z.enum(['resume', 'retry_call', 'retry_now']),
+export const resolve = z.strictObject({ task_id: z.uuid(), action: z.enum(['resume', 'retry_call', 'retry_now', 'cancel']),
   call_id: z.uuid().optional(), user_authorization: text.optional() }).superRefine((value, ctx) => {
-  if (Boolean(value.call_id) !== (value.action !== 'resume'))
+  const needsCall = value.action === 'retry_call' || value.action === 'retry_now';
+  if (Boolean(value.call_id) !== needsCall)
     ctx.addIssue({ code: 'custom', path: ['call_id'], message: 'A retry requires its current call ID.' });
   if (Boolean(value.user_authorization) !== (value.action === 'retry_call'))
     ctx.addIssue({ code: 'custom', path: ['user_authorization'], message: 'Required only for an unknown call.' });

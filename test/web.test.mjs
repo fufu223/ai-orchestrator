@@ -60,6 +60,19 @@ async function fixture(t) {
     for await (const chunk of req) raw += chunk;
     model.requests.push(raw ? JSON.parse(raw) : {});
     if (model.mode === 'hold') await new Promise(resolve => { model.release = resolve; });
+    if (model.mode === 'stream-hold') {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(': connected\n\n');
+      await new Promise(resolve => { model.release = resolve; });
+      res.write('data: {"choices":[{"delta":{"content":"partial output"}}]}\n\n');
+      await new Promise(resolve => { model.release = resolve; });
+      return res.end();
+    }
+    if (model.mode === 'stream-ok') {
+      const content = JSON.stringify({ outcome: 'analysis_complete', conclusion: 'Streamed result.', evidence_refs: [], hypotheses: [], open_questions: [] });
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      return res.end(`data: ${JSON.stringify({ choices: [{ delta: { content }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`);
+    }
     if (model.mode === 'error') { res.writeHead(503); return res.end('temporarily unavailable'); }
     res.setHeader('content-type', 'application/json');
     res.end(JSON.stringify({
@@ -195,6 +208,57 @@ test('a blocked unknown call and its safe diagnostic are visible without a retry
   assert.equal(analysis.calls[0].retryable, true);
   assert.equal(data.stats.unknown, 1);
   assert.equal(JSON.stringify(data).includes(roleKey), false);
+});
+
+test('the monitor shows live model progress and an interrupted response blocks only its task', async t => {
+  const f = await fixture(t);
+  const role = { base_url: f.base + '/v1', api_key: roleKey, model: 'fixture' };
+  f.configure({ extra: { roles: { analysis: { ...role, stream: true } } } });
+  const task = f.submitTaskWith(f.submitInput());
+  f.model.mode = 'stream-hold';
+  const { server, call } = await f.web();
+  const path = `/api/tasks/${task.task_id}`;
+  const detail = async () => (await call(path)).body;
+  const processing = f.run();
+  try {
+    await waitFor(() => f.model.release);
+    const waiting = (await detail()).lifecycle[1].calls[0];
+    assert.equal(waiting.progress_state, 'waiting');
+    assert.equal(waiting.last_progress_at, null);
+    f.model.release();
+    await waitFor(async () => (await detail()).lifecycle[1].calls[0].last_progress_at);
+    const streaming = (await detail()).lifecycle[1].calls[0];
+    assert.equal(streaming.progress_state, 'streaming');
+    f.model.release();
+    await processing;
+    const blocked = await detail();
+    assert.equal(blocked.task.status, 'blocked');
+    assert.equal(blocked.blocker.code, 'unknown_call');
+    assert.equal(blocked.lifecycle[1].calls[0].diagnostic.code, 'stream_incomplete');
+    assert.equal(blocked.lifecycle[1].calls[0].result, null);
+    assert.equal(blocked.lifecycle[1].calls[0].last_progress_at, streaming.last_progress_at);
+    f.model.mode = 'ok';
+    f.configure({ extra: { roles: { analysis: role } } });
+    const next = f.submitTaskWith(f.submitInput({ title: 'Next queued task' }));
+    assert.equal(await f.run(), true);
+    assert.equal((await call(`/api/tasks/${next.task_id}`)).body.task.status, 'done');
+    assert.equal(f.model.requests.length, 2);
+
+    f.model.mode = 'stream-ok';
+    const call_id = blocked.blocker.call_id;
+    const retried = await call(`${path}/actions`, {
+      method: 'POST', headers: { origin: server.url, 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'retry_call', call_id, user_authorization: `RETRY ${call_id}` })
+    });
+    assert.equal(retried.status, 200);
+    assert.equal(await f.run(), true);
+    assert.equal((await detail()).task.status, 'done');
+    assert.equal(f.model.requests.length, 3);
+    assert.equal(f.model.requests.at(-1).stream, true);
+  } finally {
+    f.model.mode = 'ok';
+    f.model.release?.();
+  }
 });
 
 test('monitor actions confirm an unknown attempt and show the same phase completed after retry', async t => {
@@ -614,9 +678,14 @@ test('Web providers reach their configured protocols through MCP delegation', as
     const { api_key, ...edit } = provider;
     assert.equal((await put(route, { revision: configured.body.revision, id,
       provider: { ...edit, models: [{ alias: 'other', id: 'other-model' }] } })).body.error.code, 'model_in_use');
-    const edited = await put(route, { revision: configured.body.revision, id, provider: { ...edit, label: 'Edited label' } });
+    const edited = await put(route, { revision: configured.body.revision, id, provider: { ...edit, label: 'Edited label',
+      stream: true, idle_timeout_ms: 95_000, request_timeout_ms: 320_000 } });
     assert.equal(edited.status, 200);
-    assert.equal(edited.body.providers.find(entry => entry.id === id).has_api_key, auth !== 'none');
+    const savedProvider = edited.body.providers.find(entry => entry.id === id);
+    assert.equal(savedProvider.has_api_key, auth !== 'none');
+    assert.equal(savedProvider.stream, true);
+    assert.equal(savedProvider.idle_timeout_ms, 95_000);
+    assert.equal(savedProvider.request_timeout_ms, 320_000);
     assert.ok(!JSON.stringify(edited.body).includes(key));
   }
   assert.equal(received.length, 4);
@@ -705,7 +774,7 @@ test('provider model discovery and probes use draft settings without storing cre
   assert.equal(requests.length, finalCount);
 });
 
-test('a version 4 database migrates to version 7 and backfills task creation time and root', async t => {
+test('a version 4 database migrates to version 9 and backfills task creation time and root', async t => {
   const root = mkdtempSync(join(tmpdir(), 'orchestrator-migrate-'));
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
   const home = join(root, 'home'); mkdirSync(home);
@@ -727,12 +796,13 @@ test('a version 4 database migrates to version 7 and backfills task creation tim
     ALTER TABLE automation DROP COLUMN retry_count;
     ALTER TABLE automation DROP COLUMN max_retries; ALTER TABLE automation DROP COLUMN next_retry_at;
     ALTER TABLE automation DROP COLUMN retry_policy;
+    ALTER TABLE calls DROP COLUMN progress_state; ALTER TABLE calls DROP COLUMN last_progress_at;
     ALTER TABLE tasks DROP COLUMN created; PRAGMA user_version=4;`);
   db.close();
   const reopened = openStore(home);
   try {
     const version = reopened.prepare('PRAGMA user_version').get().user_version;
-    assert.equal(version, 8);
+    assert.equal(version, 9);
     const row = reopened.prepare('SELECT created,title,root_task_id FROM tasks WHERE id=?').get(taskId);
     assert.equal(row.created, started);
     assert.equal(row.title, 'Legacy task');
@@ -741,4 +811,57 @@ test('a version 4 database migrates to version 7 and backfills task creation tim
   } finally {
     reopened.close();
   }
+});
+
+test('monitor lists child blockers, supports attempt>=2 retryable flags, and deletes unused providers', async t => {
+  const f = await fixture(t);
+  const providers = {
+    removable: { base_url: `${f.base}/v1`, api_key: roleKey, models: { fast: 'fixture-fast' } },
+    active: { base_url: `${f.base}/v1`, api_key: roleKey, models: { fast: 'fixture-fast' } }
+  };
+  f.configure({ extra: { providers, default: 'active/fast' } });
+  const { server, call } = await f.web();
+
+  // Delete provider validation (in-use rejected, unused deleted).
+  const initialProviders = await call('/api/settings/providers');
+  assert.equal(initialProviders.body.providers.length, 2);
+  const del = (id, revision) => call(`/api/settings/providers/${id}`, {
+    method: 'DELETE',
+    headers: { origin: server.url, 'content-type': 'application/json' },
+    body: JSON.stringify({ revision })
+  });
+  assert.equal((await del('active', initialProviders.body.revision)).status, 400);
+  const deleted = await del('removable', initialProviders.body.revision);
+  assert.equal(deleted.status, 200);
+  assert.deepEqual(deleted.body.providers.map(p => p.id), ['active']);
+
+  // Multi-attempt unknown call keeps retryable=true until retried; failed child surfaces blocker in listTasks.
+  const parent = f.submitTaskWith(f.submitInput({ title: 'Parent task', idempotency_key: 'parent-web' }));
+  await f.run({ analysis: 0.9 });
+  const parent2 = f.submitTaskWith(f.submitInput({ title: 'Parent with child', idempotency_key: 'parent-web-2' }));
+  const routerStep = parent2 && (await call(`/api/tasks/${parent2.task_id}`)).body.lifecycle[0].step_id;
+  const child = f.submitTaskWith(f.submitInput({
+    title: 'Child failing task', idempotency_key: 'child-web-2',
+    parent_task_id: parent2.task_id, parent_step_id: routerStep, relation: 'analysis_child'
+  }));
+  f.model.mode = 'error';
+  await f.run({ analysis: 0.9 });
+  const childDetail = (await call(`/api/tasks/${child.task_id}`)).body;
+  const call1 = childDetail.blocker.call_id;
+  await call(`/api/tasks/${child.task_id}/actions`, {
+    method: 'POST',
+    headers: { origin: server.url, 'content-type': 'application/json' },
+    body: JSON.stringify({ action: 'retry_call', call_id: call1, user_authorization: `RETRY ${call1}` })
+  });
+  await f.run({ analysis: 0.9 });
+  const secondUnknown = (await call(`/api/tasks/${child.task_id}`)).body;
+  assert.equal(secondUnknown.calls.find(c => c.call_id === call1).retryable, false);
+  assert.equal(secondUnknown.calls.find(c => c.attempt_no === 2).retryable, true);
+
+  const list = (await call('/api/tasks?roots=1')).body;
+  const parentSummary = list.tasks.find(item => item.task_id === parent2.task_id);
+  assert.equal(parentSummary.children_count, 1);
+  assert.equal(parentSummary.status, 'blocked');
+  assert.equal(parentSummary.blocker.code, 'child_blocked');
+  assert.ok(parent);
 });

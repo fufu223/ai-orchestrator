@@ -40,16 +40,19 @@ export function gatewayHeaders(url: URL, session?: string) {
   return headers;
 }
 
-export function modelEndpoint(base: URL, protocol: Protocol, mode: EndpointMode, model: string) {
+export function modelEndpoint(base: URL, protocol: Protocol, mode: EndpointMode, model: string, stream = false) {
   const endpoint = new URL(base);
   if (mode === 'full') {
-    if (protocol === 'gemini') endpoint.pathname = endpoint.pathname.replaceAll('{model}', encodeURIComponent(model));
+    if (protocol === 'gemini') endpoint.pathname = endpoint.pathname.replace(/%7Bmodel%7D/gi, encodeURIComponent(model));
+    if (protocol === 'gemini' && stream) endpoint.pathname = endpoint.pathname.replace(/:generateContent$/, ':streamGenerateContent');
+    if (protocol === 'gemini' && stream) endpoint.searchParams.set('alt', 'sse');
     return endpoint.href;
   }
   const suffix = {
     openai_chat: '/chat/completions', openai_responses: '/responses', anthropic_messages: '/messages',
-    gemini: `/models/${encodeURIComponent(model)}:generateContent`
+    gemini: `/models/${encodeURIComponent(model)}:${stream ? 'streamGenerateContent' : 'generateContent'}`
   }[protocol];
   endpoint.pathname = endpoint.pathname.replace(/\/+$/, '') + suffix;
+  if (protocol === 'gemini' && stream) endpoint.searchParams.set('alt', 'sse');
   return endpoint.href;
 }

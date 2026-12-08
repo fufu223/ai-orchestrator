@@ -435,3 +435,59 @@ test('setup creates a local template and preserves configured roles and credenti
   assert.equal(readFileSync(f.configFile, 'utf8'), before);
   assert.equal(run(['check']).status, 0);
 });
+
+test('development receives authorized evidence, repair rounds get test output, fenced patches apply, and cancel/dismiss unblock parents', async t => {
+  const f = await fixture(t);
+  f.configure();
+  const port = new URL(f.base).port;
+  writeFileSync(f.configFile, JSON.stringify({
+    router,
+    roles: {
+      analysis: { base_url: `http://127.0.0.1:${port}/v1`, api_key: roleAuth, model: 'analysis', evidence_worktrees: [f.tree] },
+      development: { base_url: `http://127.0.0.1:${port}/v1`, api_key: roleAuth, model: 'development', evidence_worktrees: [f.tree] },
+      testing: { base_url: `http://127.0.0.1:${port}/v1`, api_key: roleAuth, model: 'testing' }
+    }
+  }));
+  const runnerKey = process.platform === 'win32' ? f.tree.toLowerCase() : f.tree;
+  writeFileSync(join(f.home, 'runners.json'), JSON.stringify({
+    [runnerKey]: { test: { docker: process.execPath, image: 'fixture:local', executable: '/bin/check' } }
+  }));
+  writeFileSync(join(f.tree, 'run'), `const text = require('fs').readFileSync('menu.txt', 'utf8').trim();
+    if (text !== 'menu ready') { console.error('expected menu ready but saw ' + text); process.exit(1); }`);
+  execFileSync('git', ['-C', f.tree, 'add', 'run']);
+  execFileSync('git', ['-C', f.tree, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-m', 'Add fixture test']);
+
+  const patch = (from, to) => '```diff\n' + `diff --git a/menu.txt b/menu.txt\n--- a/menu.txt\n+++ b/menu.txt\n@@ -1 +1 @@\n-${from}\n+${to}\n` + '```';
+  f.responses.push(
+    JSON.stringify({ outcome: 'need_evidence', requests: [{ kind: 'read_file', path: 'menu.txt' }] }),
+    JSON.stringify({ outcome: 'analysis_complete', conclusion: 'menu.txt needs menu ready.', evidence_refs: ['E1-1'], hypotheses: [], open_questions: [] }),
+    patch('configured menu host unavailable', 'intermediate'),
+    'Verify menu.txt.',
+    patch('intermediate', 'menu ready')
+  );
+  const task = submitTask(f.db, f.home, { ...f.input, mode: 'workspace_write' });
+  await f.run({ analysis: 0.9, development: 0.9, testing: 0.9 });
+  const history = resumeTask(f.db, task.task_id);
+  assert.equal(history.closed, true);
+  const devCalls = f.chat.filter(req => req.model === 'development');
+  assert.equal(devCalls.length, 2);
+  assert.match(devCalls[0].messages[1].content, /configured menu host unavailable/);
+  assert.match(devCalls[1].messages[1].content, /expected menu ready but saw intermediate/);
+
+  // Failed child task can be dismissed by resuming parent, and tasks can be cancelled cleanly.
+  const parent = submitTask(f.db, f.home, { ...f.input, idempotency_key: 'parent-dismiss' });
+  const routerStep = resumeTask(f.db, parent.task_id).steps[0].id;
+  const child = submitTask(f.db, f.home, {
+    ...f.input, idempotency_key: 'failing-child', parent_task_id: parent.task_id, parent_step_id: routerStep, relation: 'analysis_child'
+  });
+  f.responses.push('not-valid-json');
+  await f.run({ analysis: 0.9 });
+  assert.equal(submitTask(f.db, f.home, { ...f.input, idempotency_key: 'parent-dismiss' }).blocker.code, 'child_blocked');
+  const resumedParent = resolveTask(f.db, { task_id: parent.task_id, action: 'resume' });
+  assert.equal(resumedParent.status, 'queued');
+  const cancelledChild = resolveTask(f.db, { task_id: child.task_id, action: 'cancel' });
+  assert.equal(cancelledChild.status, 'failed');
+  assert.equal(cancelledChild.blocker.code, 'cancelled');
+  await f.run({ analysis: 0.9 });
+  assert.equal(resumeTask(f.db, parent.task_id).closed, true);
+});
