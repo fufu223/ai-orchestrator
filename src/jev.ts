@@ -21,6 +21,56 @@ const response = z.object({ model: z.string().optional(), answers: z.record(z.st
   z.object({ type: z.literal('noul'), noul: z.number().min(0).max(1) })),
   usage: z.object({ input_tokens: z.number().int().nonnegative(), output_tokens: z.number().int().nonnegative() }).optional() });
 
+async function readRoleReply(reply: Response, eligible: string[]) {
+  if (!reply.ok) {
+    void reply.body?.cancel().catch(() => {});
+    throw Object.assign(new Fault('router_http_error', `OpenCode Go returned HTTP ${reply.status}.`), { status: reply.status, headers: reply.headers });
+  }
+  const reader = reply.body?.getReader();
+  if (!reader) throw new Fault('router_invalid_response', 'System One returned no response body.');
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > 65_536) {
+        void reader.cancel().catch(() => {});
+        throw new Fault('router_invalid_response', 'System One returned an oversized response.');
+      }
+      chunks.push(value);
+    }
+  } finally { reader.releaseLock(); }
+  const parsed = response.parse(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+  if (Object.keys(parsed.answers).length !== eligible.length || eligible.some(role => !Object.hasOwn(parsed.answers, role)))
+    throw new Fault('router_invalid_response', 'System One returned an unexpected set of role answers.');
+  return parsed;
+}
+
+/** Verify the real decision endpoint and proxy without creating a task or a routing decision. */
+export async function probeJevConnection(key: string, proxyUrl?: string, send?: typeof fetch) {
+  const transport = !send && proxyUrl ? routerTransport(proxyUrl) : undefined;
+  const signal = AbortSignal.timeout(15000);
+  try {
+    await readRoleReply(await (send ?? transport?.send ?? directFetch)(endpoint, {
+      method: 'POST', redirect: 'error', signal,
+      headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'jev-1.14', state: 'Connection check only. No project task.',
+        questions: { analysis: { type: 'noul', instructions: questions.analysis } } })
+    }), ['analysis']);
+  } catch (error) {
+    if (error instanceof Fault && error.code === 'router_http_error') {
+      const status = (error as Fault & { status: number }).status;
+      const hint = status === 401 || status === 403 ? '请检查密钥与决策权限。' : status === 429 ? '请求受限或额度不足。' : '请检查决策服务。';
+      throw new Fault('router_http_error', `JEV 返回 HTTP ${status}。${hint}`);
+    }
+    if (signal.aborted) throw new Fault('probe_timeout', 'JEV 请求在 15 秒内未完成，请检查网络和决策代理。');
+    if (error instanceof TypeError) throw new Fault('probe_network', '无法连接 JEV，请检查网络和决策代理。');
+    throw new Fault('router_invalid_response', 'JEV 没有返回有效的角色评分。');
+  } finally { await transport?.close(); }
+}
+
 export type Decision = { scores: Partial<Record<Role, number>>; selected: Role[]; adjustments: string[] };
 
 export async function routeTask(db: DatabaseSync, task: string, step: string, input: Submit, key: string,
@@ -54,27 +104,7 @@ export async function routeTask(db: DatabaseSync, task: string, step: string, in
     if (!send && proxyUrl) transport = routerTransport(proxyUrl);
     const reply = await (send ?? transport?.send ?? directFetch)(endpoint, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(45_000),
       headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-    if (!reply.ok) {
-      void reply.body?.cancel().catch(() => {});
-      throw Object.assign(new Fault('router_http_error', `OpenCode Go returned HTTP ${reply.status}.`), { status: reply.status, headers: reply.headers });
-    }
-    const reader = reply.body?.getReader();
-    if (!reader) throw new Fault('router_invalid_response', 'System One returned no response body.');
-    const chunks: Uint8Array[] = [];
-    let size = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > 65_536) {
-        void reader.cancel().catch(() => {});
-        throw new Fault('router_invalid_response', 'System One returned an oversized response.');
-      }
-      chunks.push(value);
-    }
-    const parsed = response.parse(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-    if (Object.keys(parsed.answers).length !== eligible.length || eligible.some(role => !Object.hasOwn(parsed.answers, role)))
-      throw new Fault('router_invalid_response', 'System One returned an unexpected set of role answers.');
+    const parsed = await readRoleReply(reply, eligible);
     const scores = Object.fromEntries(eligible.map(role => [role, parsed.answers[role].noul])) as Decision['scores'];
     const selected = eligible.filter(role => scores[role]! >= 0.7);
     const adjustments: string[] = [];

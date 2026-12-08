@@ -7,3 +7,9 @@ config.json
 .ai-orchestrator.roles.json
 .idea/
 /dsh-mcp/
+/dsh-image-gen/image-30b0d10a.png
+/dsh-image-gen/image-496ee421.png
+/dsh-image-gen/image-acf8f3ea.png
+/dsh-image-gen/image-dd49f0bd.png
+/test/protection.test.mjs
+/test/shared-config.test.mjs

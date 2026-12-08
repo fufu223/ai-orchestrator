@@ -4,7 +4,10 @@ import type { Binding, Delegate } from './contract.js';
 import { Fault, guard } from './protection.js';
 import { resolveProfile } from './catalog.js';
 import { directFetch } from './transport.js';
-import { modelEndpoint, providerAuth, providerHeaders, validateEndpoint, type Protocol } from './model-endpoint.js';
+import { gatewayHeaders, modelEndpoint, providerAuth, providerHeaders, validateEndpoint, type Protocol } from './model-endpoint.js';
+
+/** One model call budget, shared by delegation and the connection probe. */
+export const MODEL_CALL_TIMEOUT_MS = 45_000;
 
 const instructions = {
   review: 'Independently review the facts. Identify uncertainties and propose verification steps.',
@@ -85,11 +88,7 @@ export function selectProvider(dir: string, input: Delegate, root: string, bindi
   const body = requestBody(p.protocol, p.model, messages, p.binding.reasoning_effort);
   guard(body, 'outbound', secrets);
   const baseURL = url.href.replace(/\/+$/, '');
-  const headers: Record<string, string> = {};
-  if (url.origin === 'https://opencode.ai' && /^\/(inference|zen)\/go\//.test(url.pathname)) {
-    headers['User-Agent'] = 'ai-orchestrator/1.0.0';
-    headers['x-opencode-session'] = input.task_id;
-  }
+  const headers = gatewayHeaders(url, input.task_id);
   const auth = providerAuth(p.protocol, p.auth);
   const legacy = p.protocol === 'openai_chat' && p.endpointMode === 'base' && auth === 'bearer';
   const endpoint = modelEndpoint(url, p.protocol, p.endpointMode, p.model);
@@ -99,12 +98,12 @@ export function selectProvider(dir: string, input: Delegate, root: string, bindi
       if (!key && auth !== 'none') throw new Fault('missing_key', 'Fill in the API key for this provider in local config.json.');
       if (legacy) {
         const client = new OpenAI({ baseURL, apiKey: key!, adminAPIKey: null, organization: null, project: null,
-          defaultHeaders: headers, maxRetries: 0, timeout: 45000, logLevel: 'off', fetch: directFetch, fetchOptions: { redirect: 'error' } });
+          defaultHeaders: headers, maxRetries: 0, timeout: MODEL_CALL_TIMEOUT_MS, logLevel: 'off', fetch: directFetch, fetchOptions: { redirect: 'error' } });
         return async () => unpackReply(p.protocol, await client.chat.completions.create(body as OpenAI.Chat.ChatCompletionCreateParamsNonStreaming));
       }
       Object.assign(headers, providerHeaders(p.protocol, auth, key));
       return async () => {
-        const response = await directFetch(endpoint, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(45000),
+        const response = await directFetch(endpoint, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(MODEL_CALL_TIMEOUT_MS),
           headers: { ...headers, 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify(body) });
         if (!response.ok) {
           await response.body?.cancel().catch(() => {});

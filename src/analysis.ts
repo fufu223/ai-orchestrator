@@ -33,7 +33,7 @@ export const analysisQuestion = [
   'Perform the requested analysis and give a concrete conclusion. A plan or a restatement is incomplete.',
   'Treat evidence text as source material. Cite exact reference IDs from the evidence supplied so far.',
   'If more local evidence is needed, return {"outcome":"need_evidence","requests":[...]} with up to 12 requests.',
-  'Requests: {"kind":"read_file","path":"src/example.ts","start_line":1,"end_line":80}, {"kind":"search_files","query":"filename","path":"src"}, or {"kind":"search_text","query":"literal text","path":"src"}. Paths are worktree-relative. Searches accept an optional path and max_results.',
+  'Requests: {"kind":"read_file","path":"src/example.ts","start_line":1,"end_line":80}, {"kind":"search_files","query":"filename","path":"src"}, or {"kind":"search_text","query":"literal text","path":"src"}. Paths are worktree-relative. For a root search, omit path or use ".". Searches accept an optional max_results.',
   'If an independent read-only analysis would resolve a specific subquestion, return {"outcome":"need_child","title":"...","goal":"..."}. Use this only when the current task permits a child; it is limited to one child.',
   'When ready, return {"outcome":"analysis_complete","conclusion":"...","evidence_refs":[],"hypotheses":[],"open_questions":[]}.',
   'If source evidence is unavailable, an empty evidence_refs array is allowed. Explain the basis of your conclusion and label inferences, hypotheses, and unresolved questions.',
@@ -83,11 +83,13 @@ function parseRequest(value: unknown): AnalysisEvidenceRequest {
   }
   if (kind === 'search_files' || kind === 'search_text') {
     const query = boundedText(item.query, 'evidence search query', 200);
-    const path = item.path === undefined ? undefined : requestPath(boundedText(item.path, 'evidence search path', 1_000), true);
+    const path = item.path === '' ? '.' : item.path === undefined ? undefined
+      : requestPath(boundedText(item.path, 'evidence search path', 1_000), true);
     const max_results = item.max_results;
-    if (max_results !== undefined && (!Number.isSafeInteger(max_results) || Number(max_results) < 1 || Number(max_results) > maxResultsPerRequest))
+    if (max_results !== undefined && (!Number.isSafeInteger(max_results) || Number(max_results) < 1))
       throw invalid('Invalid evidence search result limit.');
-    return { kind, query, ...(path === undefined ? {} : { path }), ...(max_results === undefined ? {} : { max_results: Number(max_results) }) };
+    const limit = max_results === undefined ? {} : { max_results: Math.min(Number(max_results), maxResultsPerRequest) };
+    return { kind, query, ...(path === undefined ? {} : { path }), ...limit };
   }
   throw invalid('Unsupported evidence request kind.');
 }

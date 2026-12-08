@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { Fault } from './protection.js';
 
 export const protocols = ['openai_chat', 'openai_responses', 'anthropic_messages', 'gemini'] as const;
@@ -26,6 +27,16 @@ export function providerHeaders(protocol: Protocol, auth: Exclude<AuthMode, 'aut
   if (auth === 'bearer') headers.Authorization = `Bearer ${key}`;
   if (auth === 'api_key') headers[protocol === 'gemini' ? 'x-goog-api-key' : 'x-api-key'] = key!;
   if (protocol === 'anthropic_messages') headers['anthropic-version'] = '2023-06-01';
+  return headers;
+}
+
+/** Gateway headers the OpenCode Go endpoints need to route a request; empty for every other provider. */
+export function gatewayHeaders(url: URL, session?: string) {
+  const headers: Record<string, string> = {};
+  if (url.origin === 'https://opencode.ai' && /^\/(inference|zen)\/go\//.test(url.pathname)) {
+    headers['User-Agent'] = 'ai-orchestrator/1.0.0';
+    headers['x-opencode-session'] = session?.trim() || randomUUID();
+  }
   return headers;
 }
 

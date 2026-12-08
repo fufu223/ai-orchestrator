@@ -63,10 +63,28 @@ export function submitTask(db: DatabaseSync, dir: string, input: Submit, inTrans
   guard(input, 'input', configuredSecrets(dir));
   const hash = fingerprint(input);
   const replay = () => {
-    const row = db.prepare('SELECT id,input_hash FROM tasks WHERE create_key=?').get(input.idempotency_key);
+    const row = db.prepare('SELECT id,input_hash FROM tasks WHERE create_key=?').get(input.idempotency_key)
+      ?? db.prepare('SELECT t.id,a.input_hash FROM task_submission_aliases a JOIN tasks t ON t.id=a.task_id WHERE a.create_key=?')
+        .get(input.idempotency_key);
     if (!row) return null;
     if (row.input_hash !== hash || !getState(db, String(row.id))) throw new Fault('key_conflict', 'Task key belongs to different input.');
     return String(row.id);
+  };
+  const submissionHash = (value: Submit) => fingerprint([
+    value.title, value.goal, value.mode ?? 'read_only', value.constraints ?? [], value.acceptance_criteria ?? [],
+    value.parent_task_id ?? null, value.parent_step_id ?? null,
+    value.relation ?? (value.parent_task_id ? 'manual_follow_up' : 'root'),
+    value.retry_policy?.mode ?? 'automatic', value.retry_policy?.max_attempts ?? 3, value.retry_policy?.base_delay_ms ?? 2000
+  ]);
+  const existingForInput = (tree: ReturnType<typeof snapshot>) => {
+    if (input.new_run) return null;
+    const identity = submissionHash(input);
+    const collation = process.platform === 'win32' ? 'NOCASE' : 'BINARY';
+    const rows = db.prepare(`SELECT t.id,a.input FROM tasks t JOIN automation a ON a.task_id=t.id
+      WHERE json_extract(t.snapshot,'$.root')=? COLLATE ${collation}
+        AND t.title=? AND t.goal=? AND a.status IN ('queued','running','blocked','failed')
+      ORDER BY t.created DESC,t.rowid DESC`).all(tree.root, input.title, input.goal) as { id: string; input: string }[];
+    return rows.find(row => submissionHash(JSON.parse(row.input) as Submit) === identity)?.id ?? null;
   };
   const view = (task_id: string) => ({ task_id, ...automationView(db, task_id)! });
   const existing = replay();
@@ -75,6 +93,12 @@ export function submitTask(db: DatabaseSync, dir: string, input: Submit, inTrans
   const create = () => {
     const raced = replay();
     if (raced) return view(raced);
+    const duplicate = existingForInput(tree);
+    if (duplicate) {
+      db.prepare('INSERT INTO task_submission_aliases(create_key,task_id,input_hash) VALUES(?,?,?)')
+        .run(input.idempotency_key, duplicate, hash);
+      return view(duplicate);
+    }
     const parent = input.parent_task_id && input.parent_step_id ? parentFor(db, input.parent_task_id, input.parent_step_id, tree, input.mode) : null;
     const task = randomUUID();
     db.prepare('INSERT INTO tasks(id,title,goal,snapshot,create_key,input_hash,created,parent_task_id,parent_step_id,relation,root_task_id,orchestration_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)')

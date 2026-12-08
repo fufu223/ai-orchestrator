@@ -61,6 +61,8 @@ export function startWorkflow(db: DatabaseSync, dir: string, input: z.infer<type
   guard(input, 'input', configuredSecrets(dir));
   const hash = fingerprint(input);
   const existing = () => {
+    if (db.prepare('SELECT 1 FROM task_submission_aliases WHERE create_key=?').get(input.idempotency_key))
+      throw new Fault('key_conflict', '该提交键已用于自动任务。');
     const row = db.prepare(`SELECT t.id task_id,s.id step_id,t.input_hash FROM tasks t JOIN steps s ON s.task_id=t.id
       WHERE t.create_key=? AND s.seq=1`).get(input.idempotency_key);
     if (!row) return;

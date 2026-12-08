@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -115,8 +115,8 @@ async function fixture(t) {
       [snapshot.root]: { check: { executable: nodeExe, args: ['-e', `process.exit(${exitCode})`], timeout_ms: 30000 } }
     }));
   };
-  const web = async () => {
-    const server = await startWebServer(db, home, { port: 0 });
+  const web = async (options = {}) => {
+    const server = await startWebServer(db, home, { ...options, port: 0 });
     servers.push(server);
     const call = async (path, init) => {
       const response = await fetch(server.url + path, init);
@@ -224,6 +224,15 @@ test('monitor actions confirm an unknown attempt and show the same phase complet
   assert.equal(after.lifecycle[1].status, 'done');
   assert.equal(after.lifecycle[1].calls[1].retry_of_call_id, call_id);
   assert.equal(after.report.outcome, 'analysis_complete');
+});
+
+test('monitor explains failures and blockers in Chinese by default', () => {
+  const source = readFileSync(fileURLToPath(new URL('../web/app.js', import.meta.url)), 'utf8');
+  assert.match(source, /upstream_error: \['模型供应商未返回可用响应/);
+  assert.match(source, /invalid_patch: \['开发模型返回的内容不是可应用的 Git 统一差异补丁/);
+  assert.match(source, /任务异常原因/);
+  assert.match(source, /stepDescription\(node\.phase, node\.description\)/);
+  assert.doesNotMatch(source, /RETRY \$\{esc\(blocker\.call_id\)\}/);
 });
 
 test('a failed local verification is reported with its exit code and command', async t => {
@@ -360,6 +369,80 @@ test('monitor is loopback-only, read-only, redacts stored secrets and rejects ho
   const missing = await call('/api/tasks/00000000-0000-4000-8000-000000000000');
   assert.equal(missing.status, 404);
   await assert.rejects(startWebServer(f.db, f.home, { host: '0.0.0.0', port: 0 }), /loopback/);
+});
+
+test('environment detects a real idle worker in the same store and shows when it exits', async t => {
+  const f = await fixture(t);
+  f.configure();
+  const { call } = await f.web();
+  assert.equal((await call('/api/environment')).body.worker.state, 'not_seen');
+  const workerFile = fileURLToPath(new URL('../dist/worker.js', import.meta.url));
+  const worker = spawn(nodeExe, [workerFile], { env: { ...process.env, AI_ORCHESTRATOR_HOME: f.home }, stdio: 'ignore' });
+  const exited = new Promise(resolve => worker.once('exit', resolve));
+  try {
+    const online = await waitFor(async () => {
+      const response = await call('/api/environment');
+      return response.body.worker.online ? response.body : null;
+    });
+    assert.equal(online.worker.instances[0].pid, worker.pid);
+    assert.equal(online.worker.queued, 0);
+    assert.equal((await call('/api/health')).body.worker.state, 'online');
+  } finally {
+    worker.kill();
+    await exited;
+  }
+  const offline = await call('/api/environment');
+  assert.equal(offline.body.worker.online, 0);
+  assert.ok(offline.body.worker.last_seen);
+
+  const { client } = await f.startMCP();
+  const response = await client.callTool({ name: 'submit_task', arguments: f.submitInput() });
+  assert.equal(response.isError, undefined);
+  const submitted = JSON.parse(response.content[0].text);
+  assert.equal(submitted.status, 'queued');
+  assert.equal(submitted.worker.online, 0);
+  assert.match(submitted.notice, /启动后会处理原任务，无需重新提交/);
+  const detail = await call(`/api/tasks/${submitted.task_id}`);
+  assert.equal(detail.body.task.status, 'queued');
+  assert.equal(detail.body.worker.availability.online, 0);
+});
+
+test('environment tests saved connections once per effective route and preserves individual failures', async t => {
+  const f = await fixture(t);
+  const roleConfig = { base_url: f.base + '/v1', api_key: roleKey, model: 'shared' };
+  const configure = (model = 'shared') => f.configure({ extra: { roles: {
+    analysis: { ...roleConfig, model }, review: { ...roleConfig, auth: 'bearer' }
+  } } });
+  configure();
+  let jevCalls = 0;
+  const { server, call } = await f.web({ environmentTransport: { router: async (_url, init) => {
+    jevCalls++;
+    assert.equal(init.headers.Authorization, `Bearer ${routerAuth}`);
+    assert.deepEqual(Object.keys(JSON.parse(init.body).questions), ['analysis']);
+    return new Response(routerAuth, { status: 429 });
+  } } });
+  const body = JSON.stringify({ targets: ['router', 'analysis', 'review', 'development'] });
+  const post = origin => call('/api/environment/test', { method: 'POST', headers: { origin, 'content-type': 'application/json' }, body });
+  const target = (data, id) => data.targets.find(item => item.id === id);
+  const before = await call('/api/environment');
+  assert.equal(before.body.targets.length, 6);
+  assert.equal(target(before.body, 'analysis').result, null);
+  assert.equal(f.model.requests.length + jevCalls, 0);
+  assert.equal((await post('http://localhost')).status, 403);
+  const tested = await post(server.url);
+  assert.equal(tested.status, 200);
+  assert.equal(f.model.requests.length, 1);
+  assert.equal(jevCalls, 1);
+  assert.equal(target(tested.body, 'analysis').result.status, 'passed');
+  assert.deepEqual(target(tested.body, 'review').result.shared_with, ['analysis']);
+  assert.match(target(tested.body, 'router').result.message, /429/);
+  assert.equal(target(tested.body, 'development').result, null);
+  assert.equal(JSON.stringify(tested.body).includes(roleKey) || JSON.stringify(tested.body).includes(routerAuth), false);
+  assert.equal(f.db.prepare('SELECT count(*) AS total FROM tasks').get().total, 0);
+  configure('changed');
+  const changed = await call('/api/environment');
+  assert.equal(target(changed.body, 'analysis').result, null);
+  assert.equal(target(changed.body, 'review').result.status, 'passed');
 });
 
 test('health summarizes recent exceptions and task statuses', async t => {
@@ -622,7 +705,7 @@ test('provider model discovery and probes use draft settings without storing cre
   assert.equal(requests.length, finalCount);
 });
 
-test('a version 4 database migrates to version 6 and backfills task creation time and root', async t => {
+test('a version 4 database migrates to version 7 and backfills task creation time and root', async t => {
   const root = mkdtempSync(join(tmpdir(), 'orchestrator-migrate-'));
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
   const home = join(root, 'home'); mkdirSync(home);
@@ -637,7 +720,7 @@ test('a version 4 database migrates to version 6 and backfills task creation tim
   db.prepare(`INSERT INTO calls(id,task_id,step_id,input_hash,role,endpoint,model,summary,original_input,status,owner,attempt_no,started)
     VALUES(?,?,?,?,'analysis','legacy','legacy-model','goal','{}','done',1,1,?)`)
     .run('33333333-3333-4333-8333-333333333333', taskId, stepId, 'hash', started);
-    db.exec(`DROP INDEX tasks_parent; DROP INDEX tasks_root; DROP INDEX automation_retry_queue;
+    db.exec(`DROP TABLE task_submission_aliases; DROP INDEX tasks_parent; DROP INDEX tasks_root; DROP INDEX automation_retry_queue;
     ALTER TABLE tasks DROP COLUMN parent_task_id; ALTER TABLE tasks DROP COLUMN root_task_id;
     ALTER TABLE tasks DROP COLUMN parent_step_id; ALTER TABLE tasks DROP COLUMN relation;
     ALTER TABLE tasks DROP COLUMN orchestration_id; ALTER TABLE tasks DROP COLUMN result;
@@ -649,7 +732,7 @@ test('a version 4 database migrates to version 6 and backfills task creation tim
   const reopened = openStore(home);
   try {
     const version = reopened.prepare('PRAGMA user_version').get().user_version;
-    assert.equal(version, 6);
+    assert.equal(version, 8);
     const row = reopened.prepare('SELECT created,title,root_task_id FROM tasks WHERE id=?').get(taskId);
     assert.equal(row.created, started);
     assert.equal(row.title, 'Legacy task');

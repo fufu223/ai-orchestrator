@@ -12,19 +12,20 @@ import { continueTask, recordContinuationProgress } from './continuation.js';
 import { findTasks } from './discovery.js';
 import { startWorkflow } from './workflow.js';
 import { automationView, resolveTask, submitTask } from './automation.js';
+import { workerStatus } from './worker-status.js';
 import { startWebServer, type WebServer } from './web/server.js';
 
 const dir = configHome();
 const tools = [
-  ['submit_task', 'Use for natural-language requests to implement a feature, fix a bug, investigate a project issue, add tests, or produce project documentation. Submit the user’s goal, constraints, and acceptance criteria once. The orchestrator chooses the roles and its worker executes the task. Use read_only for investigation and workspace_write only when the user requests changes. Report the task ID and actual status, including any missing configuration.', schema.submit],
-  ['find_tasks', 'Find existing tasks by absolute worktree and optional literal substring. Use the existing task ID to continue.', schema.find],
-  ['continue_task', 'Inspect the next action for an existing task ID. Use resume only when explicitly requested after fixing a blocker. Use take_over_local to handle a failed patch in its checkout. Unknown calls require separate, call-specific human authorization.', schema.continuation],
-  ['resolve_task', 'Resume after resolving configuration, expedite a safely retryable call with retry_now, or authorize a single retry for the exact unknown call. For retry obtain explicit human consent for RETRY <call_id>. Never invent consent.', schema.resolve],
-  ['start_workflow', 'Split a project task into selected role stages in execution order. Pins provider/model assignments from local config.json plus optional per-task overrides. Resume for the current step and hand off relevant facts from prior results. Record actual test execution for run_tests.', schema.workflow],
-  ['create_task', 'Create a local task and first step atomically. Reuse the same key if the response is lost.', schema.create],
-  ['record_progress', 'Record local evidence or decisions with a stable event key. Only complete_local or follow_up can create a next step.', schema.progress],
-  ['delegate_model', 'Use the role default unless the user selects a model or provider. Read orchestrator://models to see configured choices. Evidence requires project approval. For unknown calls obtain explicit human consent for RETRY <call_id> before passing user_authorization and retry_of_call_id. Never invent consent.', schema.delegate],
-  ['resume_task', 'Read task evidence, external opinions, unknown calls, pending steps and worktree drift without issuing a model request.', schema.resume]
+  ['submit_task', '提交一次实现、修复、排查、测试或文档请求。若在续办已有任务，先查找任务并沿用原任务号，失败或阻塞时检查原因，避免更换提交键反复建任务。仅在用户明确要求独立新建时设 new_run=true。选择只读或可写模式，并报告任务号、实际状态和具体原因。', schema.submit],
+  ['find_tasks', '按绝对工作树路径和标题或目标中的字面关键词查找任务。续办时沿用找到的任务号。', schema.find],
+  ['continue_task', '检查已有任务的下一步。修复阻塞条件后再恢复；本地补丁失败时接手记录的检出目录。未知调用不得擅自重发。', schema.continuation],
+  ['resolve_task', '配置或修复阻塞项后恢复任务；安全的瞬时失败可立即重试。对状态未知的调用，只有获得该调用编号对应的明确授权后才能重试。', schema.resolve],
+  ['start_workflow', '仅在用户明确要求创建分阶段工作流时使用。按执行顺序选择阶段，必要时指定本地模型绑定。续办时沿用原任务号，并记录本地测试命令、退出码和结果。', schema.workflow],
+  ['create_task', '创建本地手动任务和第一步。响应丢失时使用相同幂等键重试。自动任务请使用 submit_task。', schema.create],
+  ['record_progress', '记录本地证据或决定。只有完成本地步骤或明确的后续步骤时才推进任务。', schema.progress],
+  ['delegate_model', '默认使用已配置角色模型。通过 orchestrator://models 查看供应商、模型和默认设置。发送项目证据需要项目授权。重试状态未知的调用时必须获取用户针对具体调用编号的明确授权 RETRY <call_id>，并沿用原调用输入。', schema.delegate],
+  ['resume_task', '读取任务证据、模型结果、未知调用、待办步骤和工作树变化，不会发起模型请求。', schema.resume]
 ] as const;
 
 async function main() {
@@ -52,7 +53,15 @@ async function main() {
       switch (params.name) {
         case 'continue_task': result = continueTask(db, parse(schema.continuation)); break;
         case 'find_tasks': result = findTasks(db, parse(schema.find)); break;
-        case 'submit_task': result = submitTask(db, dir, parse(schema.submit)); break;
+        case 'submit_task': {
+          const submitted = submitTask(db, dir, parse(schema.submit));
+          const worker = workerStatus(db);
+          result = { ...submitted, worker: { state: worker.state, online: worker.online, last_seen: worker.last_seen },
+            ...(submitted.status === 'queued' && !worker.online ? {
+              notice: '任务已保存。尚未检测到处理此队列的 Worker。请在 Web「环境检查」查看启动命令，或在 AI Orchestrator 目录用 Node 24 运行 npm run worker。启动后会处理原任务，无需重新提交。'
+            } : {}) };
+          break;
+        }
         case 'resolve_task': result = resolveTask(db, parse(schema.resolve)); break;
         case 'start_workflow': result = startWorkflow(db, dir, parse(schema.workflow)); break;
         case 'create_task': result = createTask(db, parse(schema.create)); break;

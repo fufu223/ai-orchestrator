@@ -116,6 +116,23 @@ async function fixture(t) {
   return { tree, home, db, input, configure, bind, connect, chat, chatAuth, requested, run, configFile, roleFile, env, responses, base, worker };
 }
 
+test('same unfinished request reuses its failed task across submission keys', async t => {
+  const f = await fixture(t);
+  const first = submitTask(f.db, f.home, f.input);
+  assert.equal(first.status, 'blocked');
+  f.db.prepare("UPDATE automation SET status='failed' WHERE task_id=?").run(first.task_id);
+  const duplicate = submitTask(f.db, f.home, { ...f.input, idempotency_key: 'embedded-menu-retry' });
+  assert.equal(duplicate.task_id, first.task_id);
+  assert.equal(duplicate.status, 'failed');
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM tasks').get().n, 1);
+  assert.equal(await f.run(), false);
+  const fresh = submitTask(f.db, f.home, { ...f.input, idempotency_key: 'embedded-menu-new-run', new_run: true });
+  assert.notEqual(fresh.task_id, first.task_id);
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM tasks').get().n, 2);
+  assert.equal(submitTask(f.db, f.home, { ...f.input, idempotency_key: 'embedded-menu-retry' }).task_id, first.task_id);
+  assert.throws(() => submitTask(f.db, f.home, { ...f.input, title: 'Another request', idempotency_key: 'embedded-menu-retry' }), { code: 'key_conflict' });
+});
+
 test('one MCP submission blocks before dispatch, resumes with the same Jev decision, and records local evidence', async t => {
   const f = await fixture(t);
   const call = await f.connect();

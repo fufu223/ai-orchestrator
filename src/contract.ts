@@ -47,7 +47,7 @@ export type Continuation = z.infer<typeof continuation>;
 export const submit = z.strictObject({
   title: text, goal: text, worktree: text, constraints: list, acceptance_criteria: list,
   mode: z.enum(['read_only', 'workspace_write']).default('read_only'), idempotency_key: key,
-  retry_policy: retryPolicy.optional(), ...childFields
+  retry_policy: retryPolicy.optional(), new_run: z.boolean().optional().describe('仅在用户明确要求独立新建同一任务时设为 true。'), ...childFields
 }).superRefine(childCheck);
 export const resolve = z.strictObject({ task_id: z.uuid(), action: z.enum(['resume', 'retry_call', 'retry_now']),
   call_id: z.uuid().optional(), user_authorization: text.optional() }).superRefine((value, ctx) => {

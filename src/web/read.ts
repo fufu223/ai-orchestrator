@@ -3,6 +3,7 @@ import { transaction } from '../database.js';
 import { effectiveStatus } from '../tasks.js';
 import { taskActionState, taskChildren, taskRelation } from '../task-graph.js';
 import type { Role } from '../contract.js';
+import { workerStatus } from '../worker-status.js';
 
 type DbRow = Record<string, unknown>;
 type CallParams = Parameters<typeof effectiveStatus>[0];
@@ -450,6 +451,7 @@ export function getTask(db: DatabaseSync, id: string) {
       blocker: actions.blocker ?? blockerView(task.blocker),
       worker: {
         automatic,
+        availability: workerStatus(db),
         owner: task.owner === null || task.owner === undefined ? null : asNumber(task.owner),
         alive: workerAlive(task.owner),
         claimed_at: task.claimed_at === null || task.claimed_at === undefined ? null : asNumber(task.claimed_at),

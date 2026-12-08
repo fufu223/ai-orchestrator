@@ -20,6 +20,8 @@ export function createTask(db: DatabaseSync, input: Create) {
   const hash = fingerprint(input);
   function existing() {
     if (!input.idempotency_key) return;
+    if (db.prepare('SELECT 1 FROM task_submission_aliases WHERE create_key=?').get(input.idempotency_key))
+      throw new Fault('key_conflict', '该提交键已用于自动任务。');
     const row = db.prepare(`SELECT t.id task_id,s.id step_id,t.input_hash FROM tasks t
       JOIN steps s ON t.id=s.task_id AND s.seq=1 WHERE t.create_key=?`).get(input.idempotency_key);
     if (!row) return;

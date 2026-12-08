@@ -11,6 +11,8 @@ import { resolve as taskResolution } from '../contract.js';
 import { Fault, redact } from '../protection.js';
 import { getTask, listTasks } from './read.js';
 import { probeProvider } from '../provider-probe.js';
+import { EnvironmentMonitor, type EnvironmentTransport } from '../environment.js';
+import { workerStatus } from '../worker-status.js';
 
 const assetRoot = fileURLToPath(new URL('../../web/', import.meta.url));
 const assets = new Map<string, { file: string; type: string }>([
@@ -31,7 +33,7 @@ const securityHeaders = {
 
 type Redactor = (value: unknown) => unknown;
 export type WebServer = { url: string; port: number; close: () => Promise<void> };
-export type WebOptions = { port?: number; host?: string; log?: (message: string) => void };
+export type WebOptions = { port?: number; host?: string; log?: (message: string) => void; environmentTransport?: EnvironmentTransport };
 
 function redactor(dir: string): Redactor {
   const secrets = configuredSecrets(dir);
@@ -80,6 +82,7 @@ export async function startWebServer(db: DatabaseSync, dir: string, options: Web
     throw new Error('The monitor only binds to a loopback address (127.0.0.1 or ::1).');
   const log = options.log ?? (() => {});
   let probesRunning = 0;
+  const environment = new EnvironmentMonitor(db, dir, options.environmentTransport);
   const server = createServer((req, res) => {
     void route(req, res).catch(error => {
       if (req.aborted || res.destroyed) return;
@@ -98,6 +101,19 @@ export async function startWebServer(db: DatabaseSync, dir: string, options: Web
     }
     const url = new URL(req.url ?? '/', 'http://localhost');
     const path = url.pathname;
+    if (path === '/api/environment/test' && req.method === 'POST') {
+      if (req.headers.origin !== `http://${authority}`) { sendError(res, 403, 'invalid_origin', '请从本机监控页面测试连接。'); return; }
+      if (req.headers['content-type']?.split(';')[0]?.trim().toLowerCase() !== 'application/json') {
+        sendError(res, 415, 'unsupported_media_type', '连接检查请求必须使用 JSON。'); return;
+      }
+      try { sendJson(res, 200, await environment.test(await readSettingsBody(req)), redactor(dir)); }
+      catch (error) {
+        if (error instanceof ZodError) sendError(res, 400, 'invalid_probe', '请选择有效的环境检查项。');
+        else if (error instanceof Fault) sendError(res, error.code === 'probe_busy' ? 429 : error.code === 'payload_too_large' ? 413 : 400, error.code, error.message);
+        else throw error;
+      }
+      return;
+    }
     const providerSettings = path === '/api/settings/providers';
     const modelSettings = path === '/api/settings/models';
     const routerSettings = path === '/api/settings/router';
@@ -155,7 +171,13 @@ export async function startWebServer(db: DatabaseSync, dir: string, options: Web
         if (error instanceof ZodError) sendError(res, 400, 'invalid_action', '请检查任务操作及调用 ID。');
         else if (error instanceof Fault) {
           const status = error.code === 'not_found' ? 404 : error.code === 'authorization_required' ? 403 : 400;
-          sendError(res, status, error.code, error.message);
+          const message = {
+            not_found: '找不到该自动任务。',
+            authorization_required: '请确认是否重试这一次上游调用。',
+            invalid_retry: '当前调用已不处于可重试状态，请刷新任务详情。',
+            invalid_transition: '请先解决页面显示的阻塞原因，再继续原任务。'
+          }[error.code] ?? error.message;
+          sendError(res, status, error.code, message);
         } else throw error;
       }
       return;
@@ -170,10 +192,11 @@ export async function startWebServer(db: DatabaseSync, dir: string, options: Web
       return;
     }
     const scrub = redactor(dir);
+    if (path === '/api/environment') { sendJson(res, 200, environment.view(), scrub); return; }
     if (path === '/api/health') {
       const count = db.prepare('SELECT count(*) AS value FROM tasks').get() as { value: number };
       const data = listTasks(db, { status: 'exceptions', limit: 6 });
-      sendJson(res, 200, { ok: true, tasks: Number(count.value), now: data.generated_at, counts: data.counts, exceptions: data.tasks }, scrub);
+      sendJson(res, 200, { ok: true, tasks: Number(count.value), now: data.generated_at, counts: data.counts, exceptions: data.tasks, worker: workerStatus(db) }, scrub);
       return;
     }
     if (path === '/api/tasks') {

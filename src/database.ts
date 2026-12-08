@@ -14,8 +14,8 @@ export function openStore(dir: string) {
   db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL');
   transaction(db, () => {
     const version = Number(db.prepare('PRAGMA user_version').get()!.user_version);
-    if (version === 6) return;
-    if (version > 6 || version < 0) throw new Error('Unsupported database version');
+    if (version === 8) return;
+    if (version > 8 || version < 0) throw new Error('Unsupported database version');
     if (version === 0) db.exec(`
       CREATE TABLE tasks (
         id TEXT PRIMARY KEY, title TEXT NOT NULL, goal TEXT NOT NULL, snapshot TEXT NOT NULL,
@@ -83,6 +83,22 @@ export function openStore(dir: string) {
       CREATE INDEX IF NOT EXISTS tasks_root ON tasks(root_task_id);
       CREATE INDEX IF NOT EXISTS automation_retry_queue ON automation(status,next_retry_at);
       PRAGMA user_version=6;
+    `);
+    if (version < 7) db.exec(`
+      CREATE TABLE task_submission_aliases (
+        create_key TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES tasks(id),
+        input_hash TEXT NOT NULL
+      ) STRICT;
+      PRAGMA user_version=7;
+    `);
+    if (version < 8) db.exec(`
+      CREATE TABLE IF NOT EXISTS workers (
+        id TEXT PRIMARY KEY, pid INTEGER NOT NULL, host TEXT NOT NULL,
+        started_at INTEGER NOT NULL, heartbeat_at INTEGER NOT NULL, stopped_at INTEGER,
+        node_version TEXT NOT NULL
+      ) STRICT;
+      PRAGMA user_version=8;
     `);
   });
   return db;
