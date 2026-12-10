@@ -8,6 +8,8 @@
 
 AI Orchestrator 是本机 Codex 的多模型任务编排器。它通过 MCP STDIO 接收任务，把任务、步骤、事件和模型调用保存在本机 SQLite；换一个会话后，用任务号即可读回已验证事实、模型意见、未知调用和待办。V1 的目标是让 JEV 决策层负责“做什么”，本地调度核心负责“怎么做”。
 
+> **官网**：<https://fufu223.github.io/ai-orchestrator/>　源码在 [`site/`](site/)，本地预览 `npm.cmd run site` → `http://127.0.0.1:3000`
+
 ![架构总览](docs/architecture.png)
 
 ## 功能特性
@@ -78,6 +80,7 @@ npm.cmd run setup -- connection
 | `npm.cmd test` | 编译并运行 `test/*.test.mjs` |
 | `npm.cmd start` | 启动 MCP Server，通常由 Codex 拉起 |
 | `npm.cmd run web` | 启动只读 Web 任务监控，默认 `http://127.0.0.1:8787` |
+| `npm.cmd run site` | 本地预览官网首页，默认 `http://127.0.0.1:3000` |
 | `npm.cmd run setup -- install` | 注册 MCP 并生成本机配置模板 |
 | `npm.cmd run setup -- configure` / `check` | 生成或检查本机模型配置 |
 | `npm.cmd run setup -- prune-checkouts` | 清理已完成或失败任务的隔离检出目录 |
@@ -123,6 +126,21 @@ npm.cmd run web
 
 ![手动工作流的阶段与事件记录](docs/monitor-tracked.png)
 
+## 官网
+
+`site/` 是项目官网的静态实现，零构建、零依赖：`node site/serve.js` 就能跑，也可以直接交给任意静态托管。内容与仓库文档同源——特性、五阶段工作流、架构图、9 个 MCP 工具表和监控页截图都取自本 README 与 `docs/`，不额外编造能力。
+
+```powershell
+npm.cmd run site
+# AI Orchestrator site: http://127.0.0.1:3000
+```
+
+- **页面结构**：Hero 定位与终端时序演示、六项特性、五阶段工作流、架构总览、MCP 工具表、监控页截图、四步快速开始。
+- **主题**：暗色优先并跟随系统偏好；顶部按钮切换后记在浏览器本地，`?theme=light` / `?theme=dark` 可强制指定，便于分享与截图。
+- **静态服务**：`site/serve.js` 提供 MIME、404、路径穿越防护与缓存头，默认只监听 `127.0.0.1:3000`；`PORT` 与 `HOST` 环境变量可覆盖。HTML 不缓存，CSS/JS 缓存 1 小时。
+- **在线地址**：<https://fufu223.github.io/ai-orchestrator/>，由 [`.github/workflows/pages.yml`](.github/workflows/pages.yml) 在 `main` 上的 `site/` 变更后自动发布到 GitHub Pages。
+- **自托管**：Cloudflare Pages、Nginx、对象存储等直接指向 `site/` 即可，无需构建步骤；站内引用全部是相对路径，可部署在子路径下。
+
 ## 目录结构
 
 | 路径 | 用途 |
@@ -134,6 +152,7 @@ npm.cmd run web
 | `src/automation.ts` `src/jev.ts` `src/runner.ts` `src/worker.ts` `src/setup.ts` | 自动工作流、JEV 路由、本地执行、Worker 与安装命令 |
 | `src/web/` | 只读监控 API、HTTP 服务与独立启动入口 |
 | `web/` | 监控页静态资源（HTML、CSS、原生 JS） |
+| `site/` | 官网静态资源与本地静态服务，GitHub Pages 的发布源 |
 | `test/` | 验收测试、自动工作流测试与 Web 监控测试 |
 | `examples/` | 配置模板与项目交接规则 |
 | `docs/` | 架构图、监控页截图与文档资源 |
