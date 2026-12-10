@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Orchestrator · 多模型任务编排器</title>
+<meta name="description" content="AI Orchestrator 是本机 Codex 的多模型任务编排器：通过 MCP STDIO 接收任务，按 analysis / development / testing / documentation / review 五个角色委派模型，任务与调用持久化在本机 SQLite，换会话用任务号即可恢复。">
+<meta name="theme-color" content="#0B0B0F">
+<meta property="og:type" content="website">
+<meta property="og:title" content="AI Orchestrator · 多模型任务编排器">
+<meta property="og:description" content="把一件事拆给多个模型分头做完，过程可恢复、结果可验证、敏感信息不外发。">
+<link rel="icon" href="img/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="styles.css?v=5">
+</head>
+<body>
+<a class="skip" href="#main">跳到正文</a>
+
+<header class="nav" id="nav">
+  <div class="nav-inner">
+    <a class="brand" href="#top" aria-label="AI Orchestrator 首页">
+      <span class="brand-mark" aria-hidden="true">✦</span>
+      <span class="brand-text">AI Orchestrator</span>
+      <span class="brand-ver">v1.0.0</span>
+    </a>
+    <nav class="nav-links" aria-label="主导航">
+      <a href="#features">特性</a>
+      <a href="#workflow">工作流</a>
+      <a href="#architecture">架构</a>
+      <a href="#tools">MCP 工具</a>
+      <a href="#start">快速开始</a>
+    </nav>
+    <div class="nav-actions">
+      <a class="btn btn-ghost btn-sm" href="https://github.com/fufu223/ai-orchestrator" target="_blank" rel="noreferrer noopener">
+        <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.4 7.4 0 0 1 2-.27c.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+        GitHub
+      </a>
+      <button class="btn btn-icon" id="theme-toggle" type="button" aria-label="切换主题" title="切换主题">
+        <svg class="i-moon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M21 12.8A8.5 8.5 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>
+        <svg class="i-sun" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><circle cx="12" cy="12" r="4.1" fill="currentColor"/><g stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M12 2.4v2.5M12 19.1v2.5M2.4 12h2.5M19.1 12h2.5M5.3 5.3l1.8 1.8M16.9 16.9l1.8 1.8M18.7 5.3l-1.8 1.8M7.1 16.9l-1.8 1.8"/></g></svg>
+      </button>
+    </div>
+  </div>
+</header>
+
+<main id="main">
+  <section class="hero" id="top">
+    <div class="hero-glow" aria-hidden="true"></div>
+    <div class="wrap hero-grid">
+      <div class="hero-copy reveal">
+        <div class="eyebrow"><span class="dot"></span> MCP STDIO · TypeScript · 本机运行</div>
+        <h1>把一件事，<br>拆给多个模型<span class="grad">分头做完</span></h1>
+        <p class="lede">
+          AI Orchestrator 是本机 Codex 的多模型任务编排器。任务、步骤、事件与模型调用全部落在本机 SQLite，
+          换个会话用任务号就能读回已验证事实、模型意见和待办。
+        </p>
+        <p class="lede dim">决策层负责「做什么」，本地调度核心负责「怎么做」。</p>
+        <div class="cta-row">
+          <a class="btn btn-primary" href="#start">快速开始</a>
+          <a class="btn btn-ghost" href="#architecture">看架构</a>
+        </div>
+        <ul class="badges" aria-label="技术栈">
+          <li>Node.js 24 LTS</li><li>TypeScript 5.9</li><li>MCP STDIO</li><li>Windows x64</li><li>SQLite WAL</li>
+        </ul>
+      </div>
+
+      <div class="hero-panel reveal" aria-hidden="true">
+        <div class="term">
+          <div class="term-bar"><span></span><span></span><span></span><em>task · 3f9c…a21b</em></div>
+          <pre class="term-body"><span class="c-dim">$</span> submit_task <span class="c-str">"补齐导出接口并回归"</span>
+<span class="c-ok">✓</span> task 3f9c…a21b <span class="c-dim">queued</span>
+
+<span class="c-key">analysis</span>      <span class="c-dim">gpt-6.2-sol</span>        <span class="c-ok">done 2.4s</span>
+<span class="c-key">development</span>   <span class="c-dim">deepseek-v4.1</span>      <span class="c-ok">patch +142 −18</span>
+<span class="c-key">testing</span>       <span class="c-dim">npm.cmd test</span>       <span class="c-ok">exit 0</span>
+<span class="c-key">documentation</span> <span class="c-dim">glm-5.3-flash</span>     <span class="c-ok">done</span>
+<span class="c-key">review</span>        <span class="c-dim">gpt-6.2-sol</span>        <span class="c-warn">1 处风险</span>
+
+<span class="c-dim">未知调用 0 · 敏感命中 0 · 重复计费 0</span></pre>
+        </div>
+      </div>
+    </div>
+
+    <div class="wrap">
+      <div class="stats reveal">
+        <div class="stat"><b>5</b><span>角色分工</span></div>
+        <div class="stat"><b>9</b><span>MCP 工具</span></div>
+        <div class="stat"><b>SQLite</b><span>持久化与恢复</span></div>
+        <div class="stat"><b>0</b><span>已完成调用重复计费</span></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="features">
+    <div class="wrap">
+      <header class="sec-head reveal">
+        <h2>它不是「又一个 Agent」</h2>
+        <p>它管的是任务的<b>生命周期</b>：谁来做、做到哪、失败了怎么接回去。</p>
+      </header>
+      <div class="grid-3">
+        <article class="card reveal">
+          <div class="card-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 9 5-9 5-9-5 9-5Z"/><path d="m3 13 9 5 9-5"/></svg></div>
+          <h3>幂等建档，断点续接</h3>
+          <p>同一幂等键与输入返回原任务与首步 ID，事件键冲突直接拒绝。任务、步骤、事件、调用记录都在本机 SQLite，换会话按任务号恢复。</p>
+        </article>
+        <article class="card reveal">
+          <div class="card-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="4.6" r="2.1"/><circle cx="5" cy="19" r="2.1"/><circle cx="19" cy="19" r="2.1"/><path d="M12 6.8v4.4m0 0L6.7 16.6M12 11.2l5.3 5.4"/></svg></div>
+          <h3>五个角色，各用各的模型</h3>
+          <p>analysis / development / testing / documentation / review 可绑定不同供应商与模型，<code>orchestrator://models</code> 只列简称与默认项，不返回地址或密钥。</p>
+        </article>
+        <article class="card reveal">
+          <div class="card-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 5 6v6c0 4.2 2.9 7.4 7 9 4.1-1.6 7-4.8 7-9V6l-7-3Z"/><path d="m9 12 2.2 2.2L15.5 10"/></svg></div>
+          <h3>本地隔离，不动你的分支</h3>
+          <p><code>workspace_write</code> 使用任务专属 detached checkout，不直接改动当前分支；Runner 支持受信任命令与 Docker 沙箱（关网络、只读根、丢 capabilities）。</p>
+        </article>
+        <article class="card reveal">
+          <div class="card-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="4.5" y="10" width="15" height="10.5" rx="2.4"/><path d="M8 10V7.2a4 4 0 0 1 8 0V10"/></svg></div>
+          <h3>敏感信息双向拦截</h3>
+          <p>发送前与响应后各检查一次凭据和已配置密钥，命中返回 <code>sensitive_data</code> 与字段规则；日志、错误、验证输出统一脱敏。</p>
+        </article>
+        <article class="card reveal">
+          <div class="card-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M9.4 9.2a2.7 2.7 0 1 1 3.7 2.5c-.7.3-1.1.9-1.1 1.6v.3"/><path d="M12 17.2h.01"/></svg></div>
+          <h3>未知调用可控</h3>
+          <p>连接中断、响应被拦截或进程退出时标记 <code>unknown</code>，重发必须由你显式授权 <code>RETRY &lt;call_id&gt;</code>，不会偷偷重试花你的钱。</p>
+        </article>
+        <article class="card reveal">
+          <div class="card-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l2.6 7L15 5l2.4 7H21"/></svg></div>
+          <h3>看得见的运行状态</h3>
+          <p>Web 监控页看运行健康、任务时间线、JEV 决策、异常与重试；模型请求在事务外执行，已完成的调用直接复用结果。</p>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <section class="section section-alt" id="workflow">
+    <div class="wrap">
+      <header class="sec-head reveal">
+        <h2>一条任务要经过五个阶段</h2>
+        <p>手动工作流固定阶段；自动工作流由 JEV 决策层按任务评分选择角色，Worker 原子领取步骤依次执行。</p>
+      </header>
+      <ol class="flow reveal">
+        <li><span class="flow-n">01</span><h3>分析</h3><p>读工作树、取证、给出可执行方案</p></li>
+        <li><span class="flow-n">02</span><h3>开发</h3><p>产出补丁，由 Codex 本地检查并应用</p></li>
+        <li><span class="flow-n">03</span><h3>测试</h3><p>记录实际命令、退出码与摘要</p></li>
+        <li><span class="flow-n">04</span><h3>文档</h3><p>同步 README 与变更说明</p></li>
+        <li><span class="flow-n">05</span><h3>评审</h3><p>独立复核结论与风险</p></li>
+      </ol>
+      <p class="flow-note reveal">任一步失败、配置缺失或本地验证不通过，任务会暂停并记录原因，用 <code>resolve_task</code> 补配置或授权后继续。</p>
+    </div>
+  </section>
+
+  <section class="section" id="architecture">
+    <div class="wrap">
+      <header class="sec-head reveal">
+        <h2>架构</h2>
+        <p>MCP 宿主只负责递任务；编排核心在本机完成建档、委派、验证与记录。</p>
+      </header>
+      <figure class="figure reveal">
+        <img src="img/architecture.png" alt="AI Orchestrator 架构总览：Codex 与 MCP Server、本机 SQLite、手动/自动工作流、远程模型 API、JEV 决策层、Worker 与 Git checkout / Runner、Web 任务监控" loading="lazy" decoding="async">
+        <figcaption>架构总览 · 来自仓库 <code>docs/architecture.png</code></figcaption>
+      </figure>
+      <div class="grid-3 tight">
+        <article class="mini reveal"><h3>宿主侧</h3><p>Codex 通过 STDIO 建档、恢复任务、记录进度、委派模型。</p></article>
+        <article class="mini reveal"><h3>本机核心</h3><p>SQLite（WAL + 外键 + 短事务）保存任务、步骤、事件与调用；模型请求在事务外执行。</p></article>
+        <article class="mini reveal"><h3>执行与观测</h3><p>Worker 独立进程领步骤；Git detached checkout 隔离；Web 监控只读接口 + 独立入口。</p></article>
+      </div>
+    </div>
+  </section>
+
+  <section class="section section-alt" id="tools">
+    <div class="wrap">
+      <header class="sec-head reveal">
+        <h2>九个 MCP 工具，覆盖任务全生命周期</h2>
+        <p>宿主只需要会调用它们，剩下的持久化、恢复与保护都在核心内完成。</p>
+      </header>
+      <div class="table-wrap reveal">
+        <table>
+          <thead><tr><th>工具</th><th>用途</th></tr></thead>
+          <tbody>
+            <tr><td><code>start_workflow</code></td><td>创建按顺序执行的角色阶段，并固定本次任务的模型选择</td></tr>
+            <tr><td><code>create_task</code></td><td>原子创建任务和首步，重复使用同一幂等键会返回原任务</td></tr>
+            <tr><td><code>record_progress</code></td><td>记录本地验证、决策和事件，并推进下一步</td></tr>
+            <tr><td><code>delegate_model</code></td><td>调用已配置的角色模型，证据默认不外发</td></tr>
+            <tr><td><code>resume_task</code></td><td>读取任务事实、事件、模型意见、未知调用、待办和工作树漂移</td></tr>
+            <tr><td><code>submit_task</code></td><td>提交自动任务并返回任务号与当前状态</td></tr>
+            <tr><td><code>find_tasks</code></td><td>按绝对工作树路径和关键词查找已有任务候选</td></tr>
+            <tr><td><code>continue_task</code></td><td>检查任务下一步、恢复阻塞项或接手失败的本地补丁检出目录</td></tr>
+            <tr><td><code>resolve_task</code></td><td>补齐配置或忽略失败子任务后恢复，授权 <code>RETRY &lt;call_id&gt;</code>、<code>retry_now</code> 或 <code>cancel</code></td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="monitor">
+    <div class="wrap">
+      <header class="sec-head reveal">
+        <h2>自带的 Web 任务监控</h2>
+        <p>运行健康、任务详情、JEV 决策与异常，一屏看完，不用翻日志。</p>
+      </header>
+      <div class="shots">
+        <figure class="shot reveal">
+          <img src="img/monitor-list.png" alt="任务列表与状态筛选" loading="lazy" decoding="async">
+          <figcaption>任务列表与状态筛选</figcaption>
+        </figure>
+        <figure class="shot reveal">
+          <img src="img/monitor-detail.png" alt="任务详情、JEV 决策与生命周期" loading="lazy" decoding="async">
+          <figcaption>任务详情 · JEV 决策与生命周期</figcaption>
+        </figure>
+      </div>
+    </div>
+  </section>
+
+  <section class="section section-alt" id="start">
+    <div class="wrap">
+      <header class="sec-head reveal">
+        <h2>四步跑起来</h2>
+        <p>需要 Node.js 24（<code>&gt;=24.12 &lt;25</code>）与 Windows 10/11 x64。</p>
+      </header>
+      <div class="code-grid">
+        <div class="codecard reveal">
+          <div class="codecard-head"><span>构建与注册</span><button class="copy" data-copy="c1" type="button">复制</button></div>
+          <pre id="c1">npm.cmd install
+npm.cmd run build
+
+# 输出 MCP 宿主需要的 Node、入口与配置目录
+npm run setup -- connection</pre>
+        </div>
+        <div class="codecard reveal">
+          <div class="codecard-head"><span>运行</span><button class="copy" data-copy="c2" type="button">复制</button></div>
+          <pre id="c2"># 自动模式：Worker 领取并执行步骤
+npm run worker
+
+# 任务监控
+npm run web
+# → http://127.0.0.1:8787</pre>
+        </div>
+      </div>
+      <p class="note reveal">配置文件在 <code>%LOCALAPPDATA%\ai-orchestrator\config.json</code>；设置 <code>AI_ORCHESTRATOR_HOME</code> 可改用指定目录。MCP、Worker、Web 共用同一份。</p>
+    </div>
+  </section>
+</main>
+
+<footer class="footer">
+  <div class="wrap footer-inner">
+    <div class="footer-brand"><span class="brand-mark" aria-hidden="true">✦</span> AI Orchestrator</div>
+    <div class="footer-links">
+      <a href="https://github.com/fufu223/ai-orchestrator" target="_blank" rel="noreferrer noopener">GitHub</a>
+      <a href="#features">特性</a>
+      <a href="#tools">MCP 工具</a>
+      <a href="#start">快速开始</a>
+    </div>
+    <div class="footer-note">个人项目，未附开源许可证 · © 2026</div>
+  </div>
+</footer>
+
+<script src="app.js?v=5" defer></script>
+</body>
+</html>

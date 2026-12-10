@@ -12,7 +12,8 @@
     "build": "tsc -p tsconfig.json",
     "test": "npm run build && node --test test/*.test.mjs",
     "start": "node dist/server.js",
-    "web": "node dist/web/cli.js"
+    "web": "node dist/web/cli.js",
+    "site": "node site/serve.js"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",
