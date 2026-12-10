@@ -1,7 +1,7 @@
-import { normalize } from 'node:path';
 import { createParser } from 'eventsource-parser';
 import OpenAI from 'openai';
 import type { Binding, Delegate } from './contract.js';
+import { samePath } from './path-match.js';
 import { Fault, guard } from './protection.js';
 import { resolveProfile } from './catalog.js';
 import { directFetch } from './transport.js';
@@ -203,8 +203,7 @@ export { validateEndpoint };
 
 export function requireEvidenceAccess(dir: string, input: Pick<Delegate, 'role' | 'model' | 'provider'>, root: string, binding?: Binding) {
   const profile = resolveProfile(dir, input, binding);
-  const comparable = (v: string) => process.platform === 'win32' ? normalize(v).toLowerCase() : normalize(v);
-  if (!profile.evidence_worktrees.some(v => comparable(v) === comparable(root)))
+  if (!profile.evidence_worktrees.some(v => samePath(v, root)))
     throw new Fault('evidence_denied', 'Allow this worktree for this role in config.json before sending source evidence.', 'input.evidence');
 }
 
