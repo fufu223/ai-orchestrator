@@ -1,9 +1,13 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { checkRouter, rolesInOrder } from '../auto-config.js';
+import { resolveProfile } from '../catalog.js';
 import { transaction } from '../database.js';
+import { providerAuth } from '../model-endpoint.js';
 import { effectiveStatus } from '../tasks.js';
 import { taskActionState, taskChildren, taskRelation } from '../task-graph.js';
 import type { Role } from '../contract.js';
 import { workerStatus } from '../worker-status.js';
+import type { WorkerControlState } from './worker-controller.js';
 
 type DbRow = Record<string, unknown>;
 type CallParams = Parameters<typeof effectiveStatus>[0];
@@ -549,6 +553,265 @@ export function getTask(db: DatabaseSync, id: string) {
         retries: context.calls.filter(call => call.retry_of_call_id).length,
         unknown: context.calls.filter(call => callStatus(call) === 'unknown').length
       }
+    };
+  }, false);
+}
+
+function configuredRoleModels(dir: string) {
+  const routerMeta = checkRouter(dir, false);
+  const routerValid = !checkRouter(dir).issue;
+  const routerEntry = {
+    role: 'router',
+    configured: routerValid,
+    provider: routerMeta.config?.provider ?? 'opencode-go',
+    model: routerMeta.config?.model ?? 'jev-1.14'
+  };
+  const roleEntries = rolesInOrder.map(role => {
+    try {
+      const profile = resolveProfile(dir, { role });
+      const auth = providerAuth(profile.protocol, profile.auth);
+      const configured = auth === 'none' || Boolean(profile.apiKey);
+      return { role, configured, provider: profile.alias, model: profile.model };
+    } catch {
+      return { role, configured: false, provider: null as string | null, model: null as string | null };
+    }
+  });
+  return [routerEntry, ...roleEntries];
+}
+
+export function workerOverview(db: DatabaseSync, dir: string, control?: WorkerControlState) {
+  const roleModels = configuredRoleModels(dir);
+  const managed: WorkerControlState = control ?? {
+    managed_pid: null,
+    managed_running: false,
+    stopping: false,
+    started_at: null,
+    last_exit: null,
+    logs: []
+  };
+  return transaction(db, () => {
+    const status = workerStatus(db);
+    const runningRows = db.prepare(`SELECT a.task_id, a.owner, a.claimed_at, a.input, a.bindings, t.title
+      FROM automation a JOIN tasks t ON t.id=a.task_id WHERE a.status='running' ORDER BY a.claimed_at DESC`).all() as DbRow[];
+    const queuedRows = db.prepare(`SELECT a.task_id, a.input, a.next_retry_at, a.blocker, t.title, t.created
+      FROM automation a JOIN tasks t ON t.id=a.task_id WHERE a.status='queued' ORDER BY a.rowid LIMIT 8`).all() as DbRow[];
+    const queuedCount = Number((db.prepare("SELECT count(*) AS count FROM automation WHERE status='queued'").get() as DbRow).count ?? 0);
+    const runningCount = runningRows.length;
+
+    const instances = status.instances.map(instance => {
+      const activeTask = runningRows.find(row => asNumber(row.owner) === instance.pid);
+      const isManaged = Boolean(managed.managed_running && managed.managed_pid === instance.pid);
+      if (!activeTask) {
+        return { ...instance, managed: isManaged, activity_state: 'idle' as const, current: null };
+      }
+      const taskId = asText(activeTask.task_id);
+      const step = db.prepare("SELECT id,seq,kind,description,status,phase,assignment FROM steps WHERE task_id=? AND status!='done' ORDER BY seq LIMIT 1")
+        .get(taskId) as DbRow | undefined;
+      const latestCall = step
+        ? db.prepare('SELECT id,role,endpoint,model,status,owner,started,elapsed_ms,progress_state,last_progress_at,attempt_no FROM calls WHERE step_id=? ORDER BY attempt_no DESC LIMIT 1')
+          .get(asText(step.id)) as DbRow | undefined
+        : undefined;
+      const assignment = parseJson(step?.assignment);
+      const bindings = bindingsView(activeTask.bindings);
+      const phase = step?.phase ? asText(step.phase) : null;
+      const role = phase === 'router' ? 'router'
+        : (phase && roleByPhase[phase]) || (latestCall?.role ? asText(latestCall.role) : null);
+      const callState = latestCall ? callStatus(latestCall) : null;
+      const assigned = isObject(assignment) && typeof assignment.provider === 'string' && typeof assignment.model === 'string'
+        ? { provider: assignment.provider, model: assignment.model } : null;
+      const bound = role && role !== 'router' && bindings?.[role] ? bindings[role] : null;
+      const callModel = latestCall ? { provider: providerOf(asText(latestCall.endpoint)), model: asText(latestCall.model) } : null;
+      const configured = role ? roleModels.find(entry => entry.role === role) : null;
+      const resolvedModel = callModel ?? assigned ?? bound ?? (configured?.provider && configured.model
+        ? { provider: configured.provider, model: configured.model } : null);
+      const input = requestView(activeTask.input);
+      const progressState = latestCall?.progress_state === 'waiting' || latestCall?.progress_state === 'streaming'
+        ? latestCall.progress_state : null;
+      const activity_state = phase === 'router' ? 'routing' as const
+        : step && asText(step.kind) === 'local' ? 'local_exec' as const
+          : callState === 'running' && progressState === 'streaming' ? 'streaming' as const
+            : 'calling_model' as const;
+      return {
+        ...instance,
+        managed: isManaged,
+        activity_state,
+        current: {
+          task_id: taskId,
+          short_id: taskId.slice(0, 8),
+          title: clip(activeTask.title, 200),
+          mode: input.mode,
+          claimed_at: activeTask.claimed_at == null ? null : asNumber(activeTask.claimed_at),
+          step_id: step ? asText(step.id) : null,
+          step_label: step ? `step-${String(asNumber(step.seq)).padStart(3, '0')}` : null,
+          phase,
+          role,
+          kind: step ? asText(step.kind) : null,
+          description: step ? clip(step.description, 300) : null,
+          provider: resolvedModel?.provider ?? null,
+          model: resolvedModel?.model ?? null,
+          call_id: latestCall ? asText(latestCall.id) : null,
+          call_status: callState,
+          progress_state: progressState,
+          call_started: latestCall ? asNumber(latestCall.started) : null,
+          last_progress_at: latestCall?.last_progress_at == null ? null : asNumber(latestCall.last_progress_at),
+          attempt_no: latestCall ? asNumber(latestCall.attempt_no) : null
+        }
+      };
+    });
+
+    const queued_tasks = queuedRows.map(row => {
+      const id = asText(row.task_id);
+      const input = requestView(row.input);
+      return {
+        task_id: id,
+        short_id: id.slice(0, 8),
+        title: clip(row.title, 200),
+        mode: input.mode,
+        created: row.created == null ? null : asNumber(row.created),
+        next_retry_at: row.next_retry_at == null ? null : asNumber(row.next_retry_at),
+        blocker: blockerView(row.blocker)
+      };
+    });
+
+    const feed: Array<Record<string, unknown>> = [];
+    const recentWorkers = db.prepare('SELECT id,pid,started_at,stopped_at,node_version FROM workers ORDER BY started_at DESC LIMIT 8').all() as DbRow[];
+    for (const row of recentWorkers) {
+      const pid = asNumber(row.pid);
+      const wid = asText(row.id);
+      feed.push({
+        id: `worker-start:${wid}`,
+        time: asNumber(row.started_at),
+        kind: 'worker_started',
+        status: 'online',
+        pid,
+        task_id: null,
+        task_title: null,
+        role: null,
+        phase: null,
+        provider: null,
+        model: null,
+        summary: `Worker 进程上线（PID ${pid} · ${asText(row.node_version)}）`,
+        elapsed_ms: null,
+        progress_state: null
+      });
+      if (row.stopped_at !== null && row.stopped_at !== undefined) {
+        feed.push({
+          id: `worker-stop:${wid}`,
+          time: asNumber(row.stopped_at),
+          kind: 'worker_stopped',
+          status: 'offline',
+          pid,
+          task_id: null,
+          task_title: null,
+          role: null,
+          phase: null,
+          provider: null,
+          model: null,
+          summary: `Worker 进程停止（PID ${pid}）`,
+          elapsed_ms: null,
+          progress_state: null
+        });
+      }
+    }
+
+    const recentClaims = db.prepare(`SELECT a.task_id, a.owner, a.claimed_at, a.status, t.title
+      FROM automation a JOIN tasks t ON t.id=a.task_id
+      WHERE a.claimed_at IS NOT NULL ORDER BY a.claimed_at DESC LIMIT 12`).all() as DbRow[];
+    for (const row of recentClaims) {
+      const taskId = asText(row.task_id);
+      const pid = row.owner == null ? null : asNumber(row.owner);
+      const claimedAt = asNumber(row.claimed_at);
+      feed.push({
+        id: `claim:${taskId}:${claimedAt}`,
+        time: claimedAt,
+        kind: 'task_claimed',
+        status: asText(row.status),
+        pid,
+        task_id: taskId,
+        task_title: clip(row.title, 160),
+        role: null,
+        phase: null,
+        provider: null,
+        model: null,
+        summary: pid ? `PID ${pid} 领取任务` : 'Worker 领取任务',
+        elapsed_ms: null,
+        progress_state: null
+      });
+    }
+
+    const recentCalls = db.prepare(`SELECT c.id, c.task_id, c.role, c.endpoint, c.model, c.status, c.owner, c.started,
+      c.elapsed_ms, c.progress_state, c.attempt_no, c.retry_of_call_id, t.title, s.phase
+      FROM calls c JOIN tasks t ON t.id=c.task_id LEFT JOIN steps s ON s.id=c.step_id
+      ORDER BY c.started DESC, c.rowid DESC LIMIT 18`).all() as DbRow[];
+    for (const row of recentCalls) {
+      const status = callStatus(row);
+      const provider = providerOf(asText(row.endpoint));
+      const model = asText(row.model);
+      const role = asText(row.role);
+      feed.push({
+        id: `call:${asText(row.id)}`,
+        time: asNumber(row.started),
+        kind: 'model_call',
+        status,
+        pid: row.owner == null ? null : asNumber(row.owner),
+        task_id: asText(row.task_id),
+        task_title: clip(row.title, 160),
+        role,
+        phase: row.phase ? asText(row.phase) : null,
+        provider,
+        model,
+        summary: `${row.retry_of_call_id ? '重试' : '调用'} ${provider} / ${model}`,
+        elapsed_ms: row.elapsed_ms == null ? null : asNumber(row.elapsed_ms),
+        progress_state: row.progress_state === 'waiting' || row.progress_state === 'streaming' ? row.progress_state : null
+      });
+    }
+
+    const recentEvents = db.prepare(`SELECT e.id, e.task_id, e.category, e.summary, e.result, e.created, t.title, s.phase
+      FROM events e JOIN tasks t ON t.id=e.task_id LEFT JOIN steps s ON s.id=e.step_id
+      ORDER BY e.rowid DESC LIMIT 18`).all() as DbRow[];
+    for (const row of recentEvents) {
+      const created = parseTime(row.created);
+      if (!created) continue;
+      const parsedResult = parseJson(row.result);
+      const execution = isObject(parsedResult) && isObject(parsedResult.execution) ? parsedResult.execution : null;
+      const phase = row.phase ? asText(row.phase) : null;
+      const role = phase && roleByPhase[phase] ? roleByPhase[phase] : null;
+      feed.push({
+        id: `event:${asText(row.id)}`,
+        time: created,
+        kind: 'step_event',
+        status: execution ? (asNumber(execution.exit_code) === 0 ? 'done' : 'failed') : asText(row.category),
+        pid: null,
+        task_id: asText(row.task_id),
+        task_title: clip(row.title, 160),
+        role,
+        phase,
+        provider: null,
+        model: null,
+        summary: execution ? `${clip(row.summary, 140)}（退出码 ${asNumber(execution.exit_code)}）` : clip(row.summary, 180),
+        elapsed_ms: null,
+        progress_state: null
+      });
+    }
+
+    feed.sort((a, b) => asNumber(b.time) - asNumber(a.time));
+
+    return {
+      ...status,
+      instances,
+      managed: {
+        running: managed.managed_running,
+        stopping: managed.stopping,
+        pid: managed.managed_pid,
+        started_at: managed.started_at,
+        last_exit: managed.last_exit,
+        logs: managed.logs
+      },
+      queued_count: queuedCount,
+      running_count: runningCount,
+      queued_tasks,
+      role_models: roleModels,
+      feed: feed.slice(0, 25)
     };
   }, false);
 }

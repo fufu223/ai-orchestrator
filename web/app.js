@@ -26,12 +26,22 @@ const ICON_MOON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.7
 const ICON_SUN = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></svg>';
 const ICON_CHEVRON = '<svg class="environment-command-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>';
 
+const ACTIVITY_LABELS = {
+  idle: '空闲监听中',
+  routing: 'JEV 决策中',
+  calling_model: '调用模型中',
+  streaming: '流式生成中',
+  local_exec: '本地执行中'
+};
+
 const state = {
   tasks: [], counts: {}, filter: 'all', q: '',
   selectedId: null, detail: null, detailError: null,
   expanded: new Set(), expandedFor: null,
+  uiExpanded: new Set(), uiInit: new Set(),
   route: 'health',
   health: null, healthError: null,
+  workerSummary: null, workerPending: false,
   auto: localStorage.getItem('orchestrator-monitor-auto') !== 'off',
   lastTasksSync: null, lastHealthSync: null, taskError: null, loading: true, now: Date.now()
 };
@@ -56,6 +66,10 @@ const environment = { data: null, error: null, busy: false, request: null, lastS
 const healthServiceEl = $('#health-service');
 const healthCountsEl = $('#health-counts');
 const healthExceptionsEl = $('#health-exceptions');
+const healthRecentTasksEl = $('#health-recent-tasks');
+const topbarWorkerEl = $('#topbar-worker');
+const topbarWorkerTextEl = $('#topbar-worker-text');
+const topbarWorkerBtnEl = $('#topbar-worker-btn');
 const settingsForm = $('#settings-form');
 const settingsRolesEl = $('#settings-roles');
 const settingsFeedbackEl = $('#settings-feedback');
@@ -94,7 +108,7 @@ function showToast(message, kind = 'info') {
 }
 
 let activeConfirmResolve = null;
-function openConfirmDialog({ title, message, submitLabel = '确认', verifyCallId = null }) {
+function openConfirmDialog({ title, message, submitLabel = '确认', callId = null }) {
   if (activeConfirmResolve) activeConfirmResolve(false);
   return new Promise(resolve => {
     activeConfirmResolve = value => {
@@ -105,24 +119,14 @@ function openConfirmDialog({ title, message, submitLabel = '确认', verifyCallI
     $('#confirm-dialog-message').textContent = message;
     const submitBtn = $('#confirm-submit');
     submitBtn.textContent = submitLabel;
+    submitBtn.disabled = false;
     const verifyBlock = $('#confirm-verify-block');
-    const verifyInput = $('#confirm-verify-input');
-    const verifyHint = $('#confirm-verify-hint');
-    if (verifyCallId) {
-      const expected = ['RETRY', verifyCallId].join(' ');
+    if (callId) {
       verifyBlock.hidden = false;
-      $('#confirm-call-id').textContent = verifyCallId;
-      verifyInput.value = '';
-      verifyHint.textContent = '需完整输入才可继续';
-      submitBtn.disabled = true;
-      verifyInput.oninput = () => {
-        const matched = verifyInput.value.trim() === expected;
-        submitBtn.disabled = !matched;
-        verifyHint.textContent = matched ? '授权指令已核对' : '需完整输入才可继续';
-      };
+      $('#confirm-call-id').textContent = callId;
       $('#confirm-copy-call').onclick = async () => {
         try {
-          await navigator.clipboard.writeText(verifyCallId);
+          await navigator.clipboard.writeText(callId);
           showToast('已复制调用编号。', 'success');
         } catch {
           showToast('复制失败，请手动选中编号。', 'error');
@@ -130,8 +134,6 @@ function openConfirmDialog({ title, message, submitLabel = '确认', verifyCallI
       };
     } else {
       verifyBlock.hidden = true;
-      verifyInput.oninput = null;
-      submitBtn.disabled = false;
     }
     const finish = result => {
       if (confirmDialog.open) confirmDialog.close();
@@ -145,8 +147,7 @@ function openConfirmDialog({ title, message, submitLabel = '确认', verifyCallI
     $('#confirm-close').onclick = () => finish(false);
     confirmDialog.oncancel = () => { activeConfirmResolve?.(false); };
     confirmDialog.showModal();
-    if (verifyCallId) verifyInput.focus();
-    else submitBtn.focus();
+    submitBtn.focus();
   });
 }
 
@@ -202,6 +203,9 @@ function tokens(usage) {
 }
 
 function renderFilters() {
+  const sig = JSON.stringify([state.filter, FILTERS.map(f => state.counts[f.key] ?? 0), state.counts.all ?? 0]);
+  if (filtersEl.dataset.sig === sig) return;
+  filtersEl.dataset.sig = sig;
   const focused = filtersEl.contains(document.activeElement) ? document.activeElement.dataset.filter : null;
   filtersEl.innerHTML = FILTERS.map(({ key, label }) => `<button type="button" class="filter ${state.filter === key ? 'is-active' : ''}" aria-pressed="${state.filter === key}" data-filter="${key}">${label} <span class="filter-count">${state.counts[key] ?? 0}</span></button>`).join('');
   totalEl.textContent = `(${state.counts.all ?? 0})`;
@@ -220,15 +224,48 @@ function taskItem(task) {
       </div>
       <div class="task-meta">
         <span class="task-meta-left"><span class="mono">${task.steps_done} / ${task.steps_total}</span><span>·</span><span class="dashboard-task-model" title="${esc(route)}">${esc(route)}</span></span>
-        <span class="task-age" title="${esc(formatFull(task.updated))}">${esc(relative(task.updated))}</span>
+        <span class="task-age" data-relative-time="${task.updated || ''}" title="${esc(formatFull(task.updated))}">${esc(relative(task.updated))}</span>
       </div>
       ${task.children_count ? `<div class="task-child-count">${task.children_count} 个子任务</div>` : ''}
     </div>
   </a></div>`;
 }
 
+function snapshotDisclosures(root, targetSet) {
+  const scrolls = new Map();
+  if (!root) return scrolls;
+  root.querySelectorAll('details[data-disclosure]').forEach(node => {
+    const key = node.dataset.disclosure;
+    if (!key) return;
+    if (node.open) targetSet.add(key);
+    else targetSet.delete(key);
+  });
+  root.querySelectorAll('[data-scroll-key]').forEach(node => {
+    if (node.scrollTop > 0) scrolls.set(node.dataset.scrollKey, node.scrollTop);
+  });
+  return scrolls;
+}
+
+function restoreScrollPositions(root, scrolls) {
+  if (!root || !scrolls?.size) return;
+  root.querySelectorAll('[data-scroll-key]').forEach(node => {
+    const saved = scrolls.get(node.dataset.scrollKey);
+    if (saved) node.scrollTop = saved;
+  });
+}
+
 function renderList() {
   const scroll = listEl.scrollTop;
+  const sig = JSON.stringify([
+    state.loading && !state.tasks.length,
+    state.taskError ? `${state.taskError.status}:${state.taskError.serverCode}:${state.taskError.message}` : null,
+    state.filter,
+    state.q,
+    state.selectedId,
+    state.tasks.map(t => [t.id, t.status, t.steps_done, t.steps_total, t.provider, t.model, t.updated, t.children_count, t.title])
+  ]);
+  if (listEl.dataset.signature === sig) return;
+  listEl.dataset.signature = sig;
   if (state.loading && !state.tasks.length) {
     listEl.innerHTML = '<div class="skeleton"><div class="bar"></div><div class="bar short"></div><div class="bar"></div><div class="bar short"></div></div>';
     return;
@@ -365,11 +402,12 @@ function blockerHtml(d) {
 }
 
 function callHtml(call) {
+  const key = `call:${call.call_id}:result`;
   const diag = call.diagnostic
     ? `<div class="diag">${esc(diagnosticText(call.diagnostic))}</div>`
     : '';
   const result = call.result
-    ? `<details><summary>执行结果摘要</summary><pre class="block">${esc(call.result)}</pre></details>`
+    ? `<details data-disclosure="${esc(key)}" ${state.expanded.has(key) ? 'open' : ''}><summary>执行结果摘要</summary><pre class="block" data-scroll-key="${esc(key)}">${esc(call.result)}</pre></details>`
     : '';
   return `<div class="call">
     <div class="call-head">${pill(call.status)}<span class="call-role">${esc(roleLabel(call.role))}</span>
@@ -383,12 +421,13 @@ function callHtml(call) {
 }
 
 function eventOutputHtml(event) {
+  const key = `event:${event.event_id}:evidence`;
   const execution = event.execution;
   const exec = execution
     ? `<div class="exec"><code>${esc(execution.command)}</code><span class="exit ${execution.exit_code === 0 ? 'is-ok' : 'is-bad'}">退出码 ${esc(execution.exit_code)}</span></div>`
     : '';
   const evidence = event.evidence?.length
-    ? `<details><summary>证据 / 输出</summary><pre class="block small">${esc(event.evidence.join('\n'))}</pre></details>`
+    ? `<details data-disclosure="${esc(key)}" ${state.expanded.has(key) ? 'open' : ''}><summary>证据 / 输出</summary><pre class="block small" data-scroll-key="${esc(key)}">${esc(event.evidence.join('\n'))}</pre></details>`
     : '';
   return `${exec}${evidence}`;
 }
@@ -503,11 +542,13 @@ function dashboardStage(node, focused) {
   const time = status === 'running' ? elapsedClock(node.started, state.now) : clockTime(node.ended ?? node.started);
   const details = [...node.calls.map(callHtml), ...node.events.map(eventHtml)].join('');
   const icon = { done: '✓', running: '●', failed: '!', blocked: '!' }[status] ?? '';
-  return `<details class="dashboard-stage is-${esc(status)} ${focused ? 'is-current' : ''}" data-step="${esc(node.step_id)}" ${state.expanded.has(node.step_id) ? 'open' : ''}>
+  const stepKey = `step:${node.step_id}`;
+  const modelText = [node.provider, node.model].filter(Boolean).join(' / ');
+  return `<details class="dashboard-stage is-${esc(status)} ${focused ? 'is-current' : ''}" data-step="${esc(node.step_id)}" data-disclosure="${esc(stepKey)}" ${state.expanded.has(stepKey) ? 'open' : ''}>
     <summary class="dashboard-stage-row" aria-label="${esc(phase)} · ${esc(statusLabel(status))}">
       <span class="dashboard-stage-dot" aria-hidden="true">${icon}</span>
       <span class="dashboard-stage-index">${String(node.seq).padStart(2, '0')}</span>
-      <span class="dashboard-stage-content"><span class="dashboard-stage-title"><strong>${esc(node.phase === 'router' ? 'JEV 任务决策' : phase)}</strong>${roleBadge(node.role)}</span><span class="dashboard-stage-desc" title="${esc(description)}">${esc(description)}</span></span>
+      <span class="dashboard-stage-content"><span class="dashboard-stage-title"><strong>${esc(node.phase === 'router' ? 'JEV 任务决策' : phase)}</strong>${roleBadge(node.role)}${modelText ? `<span class="dashboard-stage-model" title="${esc(modelText)}">${esc(modelText)}</span>` : ''}</span><span class="dashboard-stage-desc" title="${esc(description)}">${esc(description)}</span></span>
       <span class="dashboard-stage-status">${pill(status)}<time ${status === 'running' && node.started ? `data-elapsed-start="${node.started}"` : ''}>${time}</time></span>
       <span class="dashboard-stage-chevron" aria-hidden="true">›</span>
     </summary>
@@ -519,10 +560,14 @@ function dashboardLifecycle(d) {
   const focused = d.lifecycle.find(node => node.status === 'running' || node.status === 'blocked');
   const attachedCalls = new Set(d.lifecycle.flatMap(step => step.calls.map(call => call.call_id)));
   const detachedCalls = d.calls.filter(call => !attachedCalls.has(call.call_id));
+  const allOpen = d.lifecycle.length > 0 && d.lifecycle.every(node => state.expanded.has(`step:${node.step_id}`));
+  const toggleBtn = d.lifecycle.length
+    ? `<button type="button" class="dashboard-link" data-toggle-all-stages>${allOpen ? '全部收起' : '全部展开'}</button>`
+    : '';
   return `<section class="dashboard-card dashboard-lifecycle">
-    ${dashboardHeading('▤', '任务执行生命周期', `<span class="dashboard-badge ${d.stats.done ? 'is-good' : ''}">${d.stats.done} / ${d.stats.steps} 阶段完成</span>`)}
+    ${dashboardHeading('▤', '任务执行生命周期', `<div class="dashboard-lifecycle-actions">${toggleBtn}<span class="dashboard-badge ${d.stats.done ? 'is-good' : ''}">${d.stats.done} / ${d.stats.steps} 阶段完成</span></div>`)}
     <div class="dashboard-stages">${d.lifecycle.map(node => dashboardStage(node, node === focused)).join('') || '<p class="dashboard-empty">暂无执行阶段。</p>'}</div>
-    ${detachedCalls.length ? `<details class="dashboard-inline-disclosure" data-section="calls" ${state.expanded.has('section:calls') ? 'open' : ''}><summary>未关联阶段的调用</summary>${detachedCalls.map(callHtml).join('')}</details>` : ''}
+    ${detachedCalls.length ? `<details class="dashboard-inline-disclosure" data-section="calls" data-disclosure="section:calls" ${state.expanded.has('section:calls') ? 'open' : ''}><summary>未关联阶段的调用</summary>${detachedCalls.map(callHtml).join('')}</details>` : ''}
   </section>`;
 }
 
@@ -541,7 +586,7 @@ function dashboardDecision(d) {
       const score = decision?.scores?.[role];
       return `<li><span class="dashboard-route-role">${esc(roleLabel(role))}</span><span class="dashboard-route-value" title="${esc(route)}">${esc(route)}</span>${Number.isFinite(score) ? `<span class="dashboard-route-score" title="角色评分" aria-label="角色评分 ${score.toFixed(2)}">${score.toFixed(2)}</span>` : ''}</li>`;
     }).join('')}</ul></div>` : `<p class="dashboard-muted">${mode === 'manual' ? '此任务由手动工作流推进。' : '暂无角色与模型路由记录。'}</p>`}
-    ${alternateScores.length ? `<details class="dashboard-inline-disclosure" data-section="scores" ${state.expanded.has('section:scores') ? 'open' : ''}><summary>其他角色评分</summary><dl class="dashboard-score-list">${alternateScores.map(([role, score]) => `<dt>${esc(roleLabel(role))}</dt><dd>${Number.isFinite(score) ? score.toFixed(2) : '—'}</dd>`).join('')}</dl></details>` : ''}
+    ${alternateScores.length ? `<details class="dashboard-inline-disclosure" data-section="scores" data-disclosure="section:scores" ${state.expanded.has('section:scores') ? 'open' : ''}><summary>其他角色评分</summary><dl class="dashboard-score-list">${alternateScores.map(([role, score]) => `<dt>${esc(roleLabel(role))}</dt><dd>${Number.isFinite(score) ? score.toFixed(2) : '—'}</dd>`).join('')}</dl></details>` : ''}
     ${decision?.adjustments?.length ? `<ul class="dashboard-adjustments" aria-label="决策调整">${decision.adjustments.map(item => `<li>${esc(item)}</li>`).join('')}</ul>` : ''}
   </section>`;
 }
@@ -559,7 +604,7 @@ function dashboardWorker(d) {
   return `<section class="dashboard-card dashboard-worker">
     ${dashboardHeading('▣', 'Worker 执行环境', `<span class="dashboard-badge ${worker.alive ? 'is-good' : ''}">${status}</span>`)}
     ${fields.length ? `<dl class="dashboard-worker-grid">${fields.map(([label, value]) => `<div><dt>${label}</dt><dd title="${esc(value)}">${esc(value)}</dd></div>`).join('')}</dl>` : '<p class="dashboard-muted">暂无进程或工作树记录。</p>'}
-    ${worker.changes ? `<details class="dashboard-inline-disclosure" data-section="changes" ${state.expanded.has('section:changes') ? 'open' : ''}><summary>工作树变更</summary><pre class="block">${esc(worker.changes)}</pre></details>` : ''}
+    ${worker.changes ? `<details class="dashboard-inline-disclosure" data-section="changes" data-disclosure="section:changes" ${state.expanded.has('section:changes') ? 'open' : ''}><summary>工作树变更</summary><pre class="block" data-scroll-key="section:changes">${esc(worker.changes)}</pre></details>` : ''}
   </section>`;
 }
 
@@ -584,6 +629,7 @@ function dashboardEvents(d) {
 
 function renderDetail(resetScroll = false) {
   const scroll = detailEl.scrollTop;
+  const savedScrolls = resetScroll ? null : snapshotDisclosures(detailEl, state.expanded);
   if (!state.selectedId) { detailEl.innerHTML = emptyDetail(); return; }
   const error = state.detailError;
   const warning = error ? `<div class="banner" role="status">${ICON_WARN}<div><h3>${state.detail ? '任务详情刷新失败' : '无法读取任务详情'}</h3>
@@ -594,7 +640,7 @@ function renderDetail(resetScroll = false) {
   } else {
     const hasProblem = d.blocker || d.actions?.blocker || ['failed', 'blocked'].includes(d.task.status);
     detailEl.innerHTML = `<div class="detail-inner dashboard-detail-inner">
-      ${warning}${d.task.status === 'queued' && !d.worker.availability?.online ? `<div class="environment-notice">${ICON_WARN}<div><strong>尚未检测到 Worker</strong><span> 任务已保存，启动后会自动领取。</span></div><a href="#/environment">检查环境 →</a></div>` : ''}
+      ${warning}${d.task.status === 'queued' && !d.worker.availability?.online ? `<div class="environment-notice">${ICON_WARN}<div><strong>尚未检测到 Worker</strong><span> 任务已保存，可在健康台或环境页一键启动。</span></div><button type="button" class="outline-link" data-worker-action="start">立即启动 Worker</button></div>` : ''}
       ${hasProblem ? `<section aria-label="任务异常原因">${blockerHtml(d)}</section>` : ''}
       ${dashboardHero(d)}
       <div class="dashboard-columns dashboard-main">${dashboardLifecycle(d)}${dashboardDecision(d)}</div>
@@ -604,6 +650,7 @@ function renderDetail(resetScroll = false) {
     document.title = `${d.task.title} · AI Orchestrator`;
   }
   detailEl.scrollTop = resetScroll ? 0 : scroll;
+  restoreScrollPositions(detailEl, savedScrolls);
   attachDetailEvents();
 }
 
@@ -615,10 +662,10 @@ async function runTaskAction(button) {
   const body = call_id ? { action, call_id } : { action };
   if (action === 'retry_call') {
     const ok = await openConfirmDialog({
-      title: '确认后重试',
-      message: '该调用的上游结果未知，重试可能产生重复计费。请核对调用编号后确认。',
+      title: '确认重试调用',
+      message: '该调用的上游结果未知，重试可能产生重复计费，是否确认重试？',
       submitLabel: '确认重试',
-      verifyCallId: call_id
+      callId: call_id
     });
     if (!ok) return;
     body.user_authorization = ['RETRY', call_id].join(' ');
@@ -674,17 +721,26 @@ function attachDetailEvents() {
       const stage = $(`[data-step="${CSS.escape(button.dataset.eventStep)}"]`, detailEl);
       if (!stage) return;
       stage.open = true;
+      state.expanded.add(`step:${button.dataset.eventStep}`);
       $('summary', stage).focus({ preventScroll: true });
       stage.scrollIntoView({ block: 'nearest' });
     });
   });
-  detailEl.querySelectorAll('details[data-step], details[data-section]').forEach(node => {
-    node.addEventListener('toggle', () => {
-      if (!node.isConnected) return;
-      const id = node.dataset.step ?? `section:${node.dataset.section}`;
-      if (!id) return;
-      if (node.open) state.expanded.add(id); else state.expanded.delete(id);
-    });
+  detailEl.querySelector('[data-toggle-all-stages]')?.addEventListener('click', event => {
+    const stages = [...detailEl.querySelectorAll('details[data-step]')];
+    const allOpen = stages.length > 0 && stages.every(node => node.open);
+    for (const stage of stages) {
+      stage.open = !allOpen;
+      const key = stage.dataset.disclosure;
+      if (key) {
+        if (!allOpen) state.expanded.add(key);
+        else state.expanded.delete(key);
+      }
+    }
+    event.currentTarget.textContent = allOpen ? '全部展开' : '全部收起';
+  });
+  detailEl.querySelectorAll('[data-worker-action]').forEach(button => {
+    button.addEventListener('click', () => void controlWorker(button.dataset.workerAction));
   });
   detailEl.querySelectorAll('[data-copy]').forEach(button => {
     button.addEventListener('click', async () => {
@@ -1291,6 +1347,82 @@ function updateSettingsDraft(event) {
 
 function taskHref(id) { return `#/task/${encodeURIComponent(id)}`; }
 
+function workerControlMeta(worker) {
+  const online = (worker?.online ?? 0) > 0;
+  const managedRunning = Boolean(worker?.managed?.running || worker?.managed?.managed_running || worker?.instances?.some(item => item.managed));
+  const stopping = Boolean(worker?.managed?.stopping);
+  const busyInstance = worker?.instances?.find(item => item.current);
+  const externalOnly = online && !managedRunning;
+  const canStart = !online && !state.workerPending;
+  const canStop = managedRunning && !stopping && !state.workerPending;
+  return { online, managedRunning, stopping, busyInstance, externalOnly, canStart, canStop };
+}
+
+function renderTopbarWorker(worker = state.workerSummary) {
+  if (!topbarWorkerEl || !topbarWorkerTextEl || !topbarWorkerBtnEl) return;
+  if (!worker) {
+    topbarWorkerEl.className = 'topbar-worker';
+    topbarWorkerTextEl.textContent = 'Worker 读取中…';
+    topbarWorkerBtnEl.textContent = '启动';
+    topbarWorkerBtnEl.disabled = true;
+    topbarWorkerBtnEl.dataset.workerAction = 'start';
+    return;
+  }
+  const meta = workerControlMeta(worker);
+  const tone = meta.busyInstance ? 'is-busy' : meta.online ? 'is-online' : 'is-offline';
+  topbarWorkerEl.className = `topbar-worker ${tone}`;
+  if (meta.stopping) {
+    topbarWorkerTextEl.textContent = 'Worker 停止中…';
+  } else if (meta.busyInstance?.current) {
+    const cur = meta.busyInstance.current;
+    const model = [cur.provider, cur.model].filter(Boolean).join('/');
+    topbarWorkerTextEl.textContent = model ? `执行中 · ${model}` : `执行中 · ${cur.short_id}`;
+  } else if (meta.online) {
+    const pid = worker.instances?.[0]?.pid;
+    topbarWorkerTextEl.textContent = pid ? `Worker 在线 · ${pid}` : 'Worker 在线';
+  } else {
+    topbarWorkerTextEl.textContent = 'Worker 已停止';
+  }
+  if (meta.externalOnly) {
+    topbarWorkerBtnEl.textContent = '外部运行';
+    topbarWorkerBtnEl.disabled = true;
+    topbarWorkerBtnEl.title = '当前在线的是外部终端启动的 Worker，请在原终端停止';
+    topbarWorkerBtnEl.dataset.workerAction = 'stop';
+  } else if (meta.managedRunning) {
+    topbarWorkerBtnEl.textContent = meta.stopping ? '停止中' : state.workerPending ? '处理中' : '停止';
+    topbarWorkerBtnEl.disabled = !meta.canStop;
+    topbarWorkerBtnEl.title = '停止 Web 托管的 Worker 进程';
+    topbarWorkerBtnEl.dataset.workerAction = 'stop';
+  } else {
+    topbarWorkerBtnEl.textContent = state.workerPending ? '启动中' : '启动';
+    topbarWorkerBtnEl.disabled = !meta.canStart;
+    topbarWorkerBtnEl.title = '在后台启动 Worker 进程并开始领取任务';
+    topbarWorkerBtnEl.dataset.workerAction = 'start';
+  }
+}
+
+async function controlWorker(action) {
+  if (state.workerPending || (action !== 'start' && action !== 'stop')) return;
+  state.workerPending = true;
+  renderTopbarWorker();
+  if (state.route === 'health') renderHealth();
+  if (state.route === 'environment') renderEnvironment();
+  try {
+    const result = await api(`/api/worker/${action}`, { method: 'POST', body: '{}' }, 12000);
+    if (result.worker) {
+      state.workerSummary = result.worker;
+      if (state.health) state.health = { ...state.health, worker: result.worker };
+    }
+    showToast(result.message || (action === 'start' ? 'Worker 已启动。' : 'Worker 已停止。'), result.action === 'external_only' ? 'warning' : 'success');
+  } catch (error) {
+    showToast(requestMessage(error), 'error');
+  } finally {
+    state.workerPending = false;
+    renderTopbarWorker();
+    await refresh(true);
+  }
+}
+
 function renderEnvironment() {
   const data = environment.data;
   const busy = environment.busy || data?.testing;
@@ -1299,6 +1431,29 @@ function renderEnvironment() {
   allButton.textContent = busy ? '正在测试…' : '测试全部连接';
   $('#environment-feedback').textContent = environment.error ? `无法读取环境。${requestMessage(environment.error)}` : environment.feedback;
   if (!data) return;
+  if (!state.uiInit.has('env:command')) {
+    state.uiInit.add('env:command');
+    if (data.worker.online === 0) state.uiExpanded.add('env:command');
+  }
+  const meta = workerControlMeta(data.worker);
+  const envToggle = $('#environment-worker-toggle');
+  if (envToggle) {
+    if (meta.externalOnly) {
+      envToggle.textContent = '外部运行中';
+      envToggle.disabled = true;
+      envToggle.title = '外部终端启动的 Worker 请在原终端停止';
+    } else if (meta.managedRunning) {
+      envToggle.textContent = meta.stopping ? '正在停止…' : state.workerPending ? '处理中…' : '停止 Worker';
+      envToggle.disabled = !meta.canStop;
+      envToggle.dataset.workerAction = 'stop';
+      envToggle.className = 'outline-link';
+    } else {
+      envToggle.textContent = state.workerPending ? '正在启动…' : '启动 Worker';
+      envToggle.disabled = !meta.canStart;
+      envToggle.dataset.workerAction = 'start';
+      envToggle.className = 'primary-button';
+    }
+  }
   const online = data.worker.online > 0;
   const configured = data.targets.filter(target => target.id === 'router' || target.id === 'analysis').every(target => target.configured);
   const failed = data.targets.some(target => ['router', 'analysis'].includes(target.id) && target.result?.status === 'failed');
@@ -1308,29 +1463,34 @@ function renderEnvironment() {
     : !configured ? '自动执行所需的基础模型配置不完整' : failed ? '基础模型连接测试有失败' : 'Worker 在线，基础模型已配置';
   const summaryIcon = failed ? ICON_WARN : online && configured ? ICON_CHECK : ICON_WARN;
   summary.innerHTML = `${summaryIcon}<div><strong>${heading}</strong>
-    <span>${!online ? `${data.worker.queued} 个任务排队；尚未检测到处理此队列的 Worker。` : '模型可用性以最近测试结果为准，Worker 进程的密钥环境可能不同。'}</span></div>`;
+    <span>${!online ? `${data.worker.queued} 个任务排队；可在上方直接启动 Worker。` : '模型可用性以最近测试结果为准，外部 Worker 进程的密钥环境可能与 Web 不同。'}</span></div>`;
   const workerBadge = $('#environment-worker-status');
   workerBadge.className = `pill ${online ? 'is-passed' : 'is-env-failed'}`;
   workerBadge.textContent = online ? `${data.worker.online} 个进程在线` : ({ not_seen: '未检测到', offline: '已停止', stale: '心跳过期或进程已退出' }[data.worker.state] || '离线');
-  const workerMarkup = `<dl class="environment-facts">
-    <div><dt>最近心跳</dt><dd class="mono">${esc(formatFull(data.worker.last_seen))}</dd></div>
-    <div><dt>在线进程</dt><dd>${esc(data.worker.instances.map(instance => instance.pid).join('、') || '无')}</dd></div>
-    <div><dt>等待领取</dt><dd><span class="${data.worker.queued ? 'is-queued-count' : ''}">${esc(data.worker.queued)} 个任务</span></dd></div>
-  </dl>
-  <details id="environment-command" class="environment-command-box" ${!online ? 'open' : ''}>
-    <summary class="environment-command-summary">
-      <span class="environment-command-title">${ICON_CHEVRON}<span>Worker 启动命令</span></span>
-      <button type="button" id="environment-copy" class="outline-link">复制命令</button>
-    </summary>
-    <p class="environment-command-note">使用与当前页面相同的任务库；启动后会领取原任务。</p>
-    <pre class="code-block"><code>${esc(data.worker.command)}</code></pre>
-  </details>`;
+  const workerSig = JSON.stringify([data.worker.online, data.worker.state, data.worker.instances.map(i => i.pid), data.worker.queued, data.worker.command]);
   const workerEl = $('#environment-worker');
-  if (workerEl.dataset.content !== workerMarkup) {
-    const commandOpen = $('#environment-command')?.open;
-    workerEl.innerHTML = workerMarkup;
-    if (commandOpen !== undefined) $('#environment-command').open = commandOpen;
-    workerEl.dataset.content = workerMarkup;
+  if (workerEl.dataset.content !== workerSig) {
+    snapshotDisclosures(workerEl, state.uiExpanded);
+    workerEl.innerHTML = `<dl class="environment-facts">
+      <div><dt>最近心跳</dt><dd class="mono" data-heartbeat-time="${data.worker.last_seen ?? ''}">${esc(formatFull(data.worker.last_seen))}</dd></div>
+      <div><dt>在线进程</dt><dd>${esc(data.worker.instances.map(instance => instance.pid).join('、') || '无')}</dd></div>
+      <div><dt>等待领取</dt><dd><span class="${data.worker.queued ? 'is-queued-count' : ''}">${esc(data.worker.queued)} 个任务</span></dd></div>
+    </dl>
+    <details id="environment-command" class="environment-command-box" data-disclosure="env:command" ${state.uiExpanded.has('env:command') ? 'open' : ''}>
+      <summary class="environment-command-summary">
+        <span class="environment-command-title">${ICON_CHEVRON}<span>Worker 手动启动命令（外部终端）</span></span>
+        <button type="button" id="environment-copy" class="outline-link">复制命令</button>
+      </summary>
+      <p class="environment-command-note">使用与当前页面相同的任务库；如果不想在 Web 托管运行，可复制此命令在独立终端启动。</p>
+      <pre class="code-block"><code>${esc(data.worker.command)}</code></pre>
+    </details>`;
+    workerEl.dataset.content = workerSig;
+  } else {
+    const hb = workerEl.querySelector('[data-heartbeat-time]');
+    if (hb) {
+      hb.dataset.heartbeatTime = String(data.worker.last_seen ?? '');
+      hb.textContent = formatFull(data.worker.last_seen);
+    }
   }
   const rows = data.targets.map(target => {
     const result = target.result;
@@ -1357,6 +1517,10 @@ async function loadEnvironment() {
   environment.request = (async () => {
     try {
       environment.data = await api('/api/environment');
+      if (environment.data?.worker) {
+        state.workerSummary = { ...(state.workerSummary ?? {}), ...environment.data.worker };
+        renderTopbarWorker();
+      }
       environment.error = null;
       environment.lastSync = Date.now();
     } catch (error) { environment.error = error; }
@@ -1387,34 +1551,232 @@ async function testEnvironment(targets) {
   }
 }
 
+function renderWorkerConsole(worker) {
+  const pillEl = $('#health-worker-pill');
+  const sourceEl = $('#health-worker-source');
+  const toggleBtn = $('#health-worker-toggle');
+  const metaEl = $('#health-worker-meta');
+  const instancesEl = $('#health-worker-instances');
+  const queueCountEl = $('#health-queue-count');
+  const queueEl = $('#health-worker-queue');
+  const roleModelsEl = $('#health-role-models');
+  const feedEl = $('#health-worker-feed');
+  const logsWrapEl = $('#health-worker-logs');
+
+  if (!worker) {
+    pillEl.className = 'pill is-unconfigured';
+    pillEl.textContent = '读取中';
+    sourceEl.hidden = true;
+    toggleBtn.disabled = true;
+    return;
+  }
+
+  const meta = workerControlMeta(worker);
+  pillEl.className = `pill ${meta.busyInstance ? 'is-running' : meta.online ? 'is-passed' : 'is-env-failed'}`;
+  pillEl.textContent = meta.stopping ? '停止中' : meta.busyInstance ? '执行中' : meta.online ? `${worker.online} 个进程在线` : ({ not_seen: '未启动', offline: '已停止', stale: '心跳过期' }[worker.state] || '已停止');
+
+  sourceEl.hidden = !meta.online;
+  if (meta.online) {
+    sourceEl.textContent = meta.managedRunning ? 'Web 托管进程' : '外部终端进程';
+  }
+
+  if (meta.externalOnly) {
+    toggleBtn.textContent = '外部运行中';
+    toggleBtn.disabled = true;
+    toggleBtn.className = 'outline-link';
+    toggleBtn.title = '当前在线的是外部终端启动的 Worker，请在原终端停止';
+  } else if (meta.managedRunning) {
+    toggleBtn.textContent = meta.stopping ? '正在停止…' : state.workerPending ? '处理中…' : '停止 Worker';
+    toggleBtn.disabled = !meta.canStop;
+    toggleBtn.className = 'outline-link';
+    toggleBtn.dataset.workerAction = 'stop';
+    toggleBtn.title = '停止当前 Web 托管的 Worker';
+  } else {
+    toggleBtn.textContent = state.workerPending ? '正在启动…' : '启动 Worker';
+    toggleBtn.disabled = !meta.canStart;
+    toggleBtn.className = 'primary-button';
+    toggleBtn.dataset.workerAction = 'start';
+    toggleBtn.title = '由 Web 启动后台 Worker 开始领取任务';
+  }
+
+  metaEl.textContent = worker.last_seen ? `最近心跳 ${formatFull(worker.last_seen)}` : '尚无心跳记录';
+
+  const instanceSig = JSON.stringify([worker.online, meta.managedRunning, meta.stopping, worker.instances.map(i => ({ ...i, heartbeat_at: 0 })), worker.managed?.last_exit, state.workerPending]);
+  if (instancesEl.dataset.sig !== instanceSig) {
+    instancesEl.dataset.sig = instanceSig;
+    if (worker.instances?.length) {
+      instancesEl.innerHTML = worker.instances.map(instance => {
+        const cur = instance.current;
+        const activity = ACTIVITY_LABELS[instance.activity_state] ?? '运行中';
+        const activityClass = instance.activity_state === 'idle' ? 'is-waiting' : 'is-running';
+        const modelText = cur ? ([cur.provider, cur.model].filter(Boolean).join(' / ') || (cur.kind === 'local' ? '本地 Runner' : '解析中…')) : '等待任务分配';
+        const start = cur?.call_started || cur?.claimed_at;
+        return `<div class="worker-instance-card ${cur ? 'is-busy' : ''}">
+          <div class="worker-instance-top">
+            <div class="worker-instance-id">
+              <strong>PID ${esc(instance.pid)}</strong>
+              <span class="tag">${instance.managed ? 'Web 托管' : '外部进程'}</span>
+              <span class="pill ${activityClass}">${esc(activity)}</span>
+            </div>
+            <div class="worker-instance-meta">
+              <span>${esc(instance.node_version)}</span>
+              <span>启动于 ${esc(clockTime(instance.started_at))}</span>
+            </div>
+          </div>
+          ${cur ? `<div class="worker-instance-live">
+            <div class="worker-live-task">
+              <a href="${taskHref(cur.task_id)}" title="${esc(cur.title)}">${esc(cur.title)}</a>
+              <span class="mono">${esc(cur.step_label || '')}</span>
+            </div>
+            <div class="worker-live-grid">
+              <div><span>当前角色 / 阶段</span><strong>${esc(cur.role ? roleLabel(cur.role) : '—')} · ${esc(phaseLabel(cur.phase))}</strong></div>
+              <div><span>当前调用模型</span><strong class="mono" title="${esc(modelText)}">${esc(modelText)}</strong></div>
+              <div><span>本步耗时</span><strong class="mono" ${start ? `data-elapsed-start="${start}"` : ''}>${elapsedClock(start, state.now)}</strong></div>
+            </div>
+          </div>` : '<p class="worker-idle-note">正在轮询本机 SQLite 队列（每 500ms 检查一次），新提交的自动任务将由该进程立即领取。</p>'}
+        </div>`;
+      }).join('');
+    } else {
+      const exitText = worker.managed?.last_exit
+        ? `上次退出于 ${formatFull(worker.managed.last_exit.at)}（code=${worker.managed.last_exit.code ?? 'null'}）。`
+        : '点击右侧或下方按钮即可由 Web 托管拉起 Worker。';
+      instancesEl.innerHTML = `<div class="worker-offline-box">
+        <div class="worker-offline-copy">
+          <strong>当前没有在线的 Worker 进程</strong>
+          <span>${esc(exitText)}</span>
+        </div>
+        <button type="button" class="primary-button" data-worker-action="start" ${state.workerPending ? 'disabled' : ''}>${state.workerPending ? '正在启动…' : '立即启动 Worker'}</button>
+      </div>`;
+    }
+  }
+
+  queueCountEl.textContent = `${worker.queued_count ?? 0} 个排队`;
+  const queueSig = JSON.stringify(worker.queued_tasks ?? []);
+  if (queueEl.dataset.sig !== queueSig) {
+    queueEl.dataset.sig = queueSig;
+    queueEl.innerHTML = worker.queued_tasks?.length
+      ? worker.queued_tasks.map(item => `<a class="worker-queue-item" href="${taskHref(item.task_id)}">
+          <strong title="${esc(item.title)}">${esc(item.title)}</strong>
+          <span>${item.next_retry_at ? `等待重试 · ${clockTime(item.next_retry_at)}` : '等待领取'}</span>
+        </a>`).join('')
+      : '<div class="worker-queue-empty">队列空闲，暂无等待领取的自动任务。</div>';
+  }
+
+  const rolesSig = JSON.stringify(worker.role_models ?? []);
+  if (roleModelsEl.dataset.sig !== rolesSig) {
+    roleModelsEl.dataset.sig = rolesSig;
+    roleModelsEl.innerHTML = (worker.role_models ?? []).map(item => {
+      const model = [item.provider, item.model].filter(Boolean).join(' / ') || '未配置';
+      return `<div class="role-model-chip ${item.configured ? '' : 'is-missing'}">
+        <div class="role-model-top"><strong>${esc(roleLabel(item.role))}</strong><span class="role-model-state">${item.configured ? '就绪' : '缺配置'}</span></div>
+        <div class="role-model-val" title="${esc(model)}">${esc(model)}</div>
+      </div>`;
+    }).join('');
+  }
+
+  const feedSig = JSON.stringify(worker.feed ?? []);
+  if (feedEl.dataset.sig !== feedSig) {
+    feedEl.dataset.sig = feedSig;
+    if (!worker.feed?.length) {
+      feedEl.innerHTML = '<p class="overview-empty">暂无 Worker 领取或执行记录。</p>';
+    } else {
+      feedEl.innerHTML = `<ol class="worker-feed-list">${worker.feed.map(entry => {
+        const modelTag = [entry.provider, entry.model].filter(Boolean).join(' / ');
+        const tone = entry.kind === 'worker_started' || entry.kind === 'worker_stopped' || entry.kind === 'task_claimed' ? entry.kind : (entry.status || 'info');
+        const elapsedText = entry.elapsed_ms != null ? duration(entry.elapsed_ms) : entry.status === 'running' ? (entry.progress_state === 'streaming' ? '生成中' : '等待响应') : '';
+        return `<li class="worker-feed-item is-${esc(tone)}">
+          <span class="worker-feed-dot" aria-hidden="true"></span>
+          <div class="worker-feed-content">
+            <div class="worker-feed-top">
+              <span class="worker-feed-title">
+                ${entry.role ? roleBadge(entry.role) : ''}
+                <strong>${esc(entry.summary)}</strong>
+              </span>
+              <span class="worker-feed-time" title="${esc(formatFull(entry.time))}">${esc(clockTime(entry.time))}</span>
+            </div>
+            <div class="worker-feed-meta">
+              ${entry.task_id ? `<a class="worker-feed-task" href="${taskHref(entry.task_id)}" title="${esc(entry.task_title || entry.task_id)}">${esc(entry.task_title || entry.task_id.slice(0, 8))}</a>` : ''}
+              ${modelTag ? `<span class="mono">${esc(modelTag)}</span>` : ''}
+              ${elapsedText ? `<span>${esc(elapsedText)}</span>` : ''}
+            </div>
+          </div>
+        </li>`;
+      }).join('')}</ol>`;
+    }
+  }
+
+  const logs = worker.managed?.logs ?? [];
+  const logsSig = JSON.stringify(logs);
+  if (logsWrapEl.dataset.sig !== logsSig) {
+    const scrolls = snapshotDisclosures(logsWrapEl, state.uiExpanded);
+    logsWrapEl.dataset.sig = logsSig;
+    const text = logs.length
+      ? logs.map(item => `[${clockTime(item.time)}] [${item.stream}] ${item.text}`).join('\n')
+      : 'Web 托管 Worker 启动后会在这里实时显示标准输出与生命周期日志。';
+    logsWrapEl.innerHTML = `<details class="worker-logs-details" data-disclosure="health:worker-logs" ${state.uiExpanded.has('health:worker-logs') ? 'open' : ''}>
+      <summary>${ICON_CHEVRON}<span>Worker 运行日志（${logs.length} 条）</span></summary>
+      <pre class="code-block worker-logs-pre" data-scroll-key="health:worker-logs">${esc(text)}</pre>
+    </details>`;
+    restoreScrollPositions(logsWrapEl, scrolls);
+  }
+}
+
 function renderHealth() {
   const data = state.health;
   const error = state.healthError;
   const kind = error || data?.ok === false ? 'error' : data ? 'ok' : 'pending';
   const message = error ? '本机监控连接异常' : data?.ok === false ? '本机监控异常' : data ? '本机监控已连接' : '正在连接本机监控…';
-  const workerWarning = $('#health-worker-warning');
-  workerWarning.hidden = !data || data.worker?.online > 0;
-  workerWarning.className = 'environment-notice';
-  workerWarning.innerHTML = `${ICON_WARN}<div><strong>尚未检测到 Worker</strong><span> 自动任务会等待领取。</span></div><a href="#/environment">检查环境 →</a>`;
   healthServiceEl.className = `health-service is-${kind}`;
-  healthServiceEl.innerHTML = `<span class="health-dot"></span><strong>${message}</strong>${data?.now ? `<small>${error ? '上次检查' : '检查时间'} ${esc(formatFull(data.now))}</small>` : ''}`;
-  healthCountsEl.innerHTML = FILTERS.slice(1).map(({ key, label }) => `
-    <a class="health-card is-${key}" href="#/tasks?status=${key}">
-      <span>${label}</span><strong>${esc(data?.counts?.[key] ?? '—')}</strong><small>查看任务 <span aria-hidden="true">→</span></small>
-    </a>`).join('');
-  const exceptions = data?.exceptions;
-  if (!exceptions?.length) {
-    const msg = error ? requestMessage(error) : data ? '最近没有阻塞或失败的任务。' : '正在读取最近异常…';
-    healthExceptionsEl.innerHTML = `<p class="overview-empty">${esc(msg)}</p>`;
-    return;
+  healthServiceEl.innerHTML = `<span class="health-dot"></span><strong>${message}</strong>${data?.now ? `<small>${error ? '上次检查' : '同步时间'} ${esc(formatFull(data.now))}</small>` : ''}`;
+
+  renderWorkerConsole(data?.worker ?? state.workerSummary);
+  renderTopbarWorker(data?.worker ?? state.workerSummary);
+
+  const countsSig = JSON.stringify([data?.counts?.active, data?.counts?.done, data?.counts?.failed, data?.counts?.blocked]);
+  if (healthCountsEl.dataset.sig !== countsSig) {
+    healthCountsEl.dataset.sig = countsSig;
+    healthCountsEl.innerHTML = FILTERS.slice(1).map(({ key, label }) => `
+      <a class="health-card is-${key}" href="#/tasks?status=${key}">
+        <span>${label}</span><strong>${esc(data?.counts?.[key] ?? '—')}</strong><small>查看任务 <span aria-hidden="true">→</span></small>
+      </a>`).join('');
   }
-  healthExceptionsEl.innerHTML = `<ul class="exception-list">${exceptions.map(task => `
-    <li><a class="exception-row" href="${taskHref(task.id)}">
-      ${pill(task.status)}
-      <span class="exception-copy"><strong>${esc(task.title || task.short_id || task.id)}</strong><span>${esc(taskProblem(task.blocker)[0])}</span></span>
-      <span class="exception-time" title="${esc(formatFull(task.updated))}">${esc(relative(task.updated))}</span>
-      <span class="exception-arrow" aria-hidden="true">→</span>
-    </a></li>`).join('')}</ul>`;
+
+  const exceptions = data?.exceptions;
+  const exSig = JSON.stringify([error?.message, Boolean(data), exceptions?.map(t => [t.id, t.status, t.updated, t.blocker?.code])]);
+  if (healthExceptionsEl.dataset.sig !== exSig) {
+    healthExceptionsEl.dataset.sig = exSig;
+    if (!exceptions?.length) {
+      const msg = error ? requestMessage(error) : data ? '最近没有阻塞或失败的任务。' : '正在读取最近异常…';
+      healthExceptionsEl.innerHTML = `<p class="overview-empty">${esc(msg)}</p>`;
+    } else {
+      healthExceptionsEl.innerHTML = `<ul class="exception-list">${exceptions.map(task => `
+        <li><a class="exception-row" href="${taskHref(task.id)}">
+          ${pill(task.status)}
+          <span class="exception-copy"><strong>${esc(task.title || task.short_id || task.id)}</strong><span>${esc(taskProblem(task.blocker)[0])}</span></span>
+          <span class="exception-time" data-relative-time="${task.updated || ''}" title="${esc(formatFull(task.updated))}">${esc(relative(task.updated))}</span>
+          <span class="exception-arrow" aria-hidden="true">→</span>
+        </a></li>`).join('')}</ul>`;
+    }
+  }
+
+  const recent = data?.recent_tasks;
+  const recentSig = JSON.stringify([Boolean(data), recent?.map(t => [t.id, t.status, t.steps_done, t.steps_total, t.provider, t.model, t.updated])]);
+  if (healthRecentTasksEl && healthRecentTasksEl.dataset.sig !== recentSig) {
+    healthRecentTasksEl.dataset.sig = recentSig;
+    if (!recent?.length) {
+      healthRecentTasksEl.innerHTML = `<p class="overview-empty">${data ? '暂无任务记录。' : '正在读取最近任务…'}</p>`;
+    } else {
+      healthRecentTasksEl.innerHTML = `<ul class="exception-list">${recent.map(task => {
+        const model = [task.provider, task.model].filter(Boolean).join(' / ') || '尚无模型';
+        return `<li><a class="recent-task-row" href="${taskHref(task.id)}">
+          ${pill(task.status)}
+          <span class="recent-task-copy"><strong title="${esc(task.title)}">${esc(task.title || task.short_id || task.id)}</strong><span class="recent-task-meta">${task.steps_done} / ${task.steps_total} 阶段 · ${esc(model)}</span></span>
+          <span class="exception-time" data-relative-time="${task.updated || ''}" title="${esc(formatFull(task.updated))}">${esc(relative(task.updated))}</span>
+          <span class="exception-arrow" aria-hidden="true">→</span>
+        </a></li>`;
+      }).join('')}</ul>`;
+    }
+  }
 }
 
 function parseHashRoute() {
@@ -1467,7 +1829,30 @@ function applyHash() {
 
 function setDefaultExpanded(detail) {
   state.expandedFor = detail.task.id;
-  state.expanded = new Set();
+  state.expanded = new Set(['section:request']);
+  const focusSteps = detail.lifecycle.filter(node => ['running', 'blocked', 'failed'].includes(node.status));
+  if (focusSteps.length) {
+    for (const node of focusSteps) state.expanded.add(`step:${node.step_id}`);
+  } else if (detail.lifecycle.length) {
+    state.expanded.add(`step:${detail.lifecycle.at(-1).step_id}`);
+  }
+}
+
+function stableDetailPayload(detail) {
+  const { generated_at, ...content } = detail;
+  if (content.worker?.availability) {
+    const { last_seen, instances, ...availRest } = content.worker.availability;
+    content.worker = {
+      ...content.worker,
+      availability: {
+        ...availRest,
+        instances: Array.isArray(instances)
+          ? instances.map(({ heartbeat_at, ...item }) => item)
+          : instances
+      }
+    };
+  }
+  return content;
 }
 
 async function api(path, options = {}, timeoutMs = 8000) {
@@ -1498,6 +1883,19 @@ async function api(path, options = {}, timeoutMs = 8000) {
 let detailRequest;
 let listRequest;
 let healthRequest;
+let workerSummaryRequest;
+
+async function loadWorkerSummary() {
+  if (workerSummaryRequest) return workerSummaryRequest;
+  workerSummaryRequest = (async () => {
+    try {
+      state.workerSummary = await api('/api/worker');
+      renderTopbarWorker();
+    } catch { /* Non-fatal background refresh. */ }
+    finally { workerSummaryRequest = null; }
+  })();
+  return workerSummaryRequest;
+}
 
 async function loadDetail(id) {
   if (!id || detailRequest?.id === id) return;
@@ -1506,8 +1904,7 @@ async function loadDetail(id) {
   try {
     const detail = await api(`/api/tasks/${encodeURIComponent(id)}`);
     if (detailRequest !== request) return;
-    // Ignore generated_at so unchanged polls preserve focus and native disclosures.
-    const { generated_at, ...content } = detail;
+    const content = stableDetailPayload(detail);
     const unchanged = !state.detailError && state.detail && JSON.stringify(state.detail) === JSON.stringify(content);
     state.detail = content;
     state.detailError = null;
@@ -1561,6 +1958,7 @@ async function loadHealth() {
   healthRequest = true;
   try {
     state.health = await api('/api/health');
+    if (state.health?.worker) state.workerSummary = state.health.worker;
     state.healthError = null;
     state.lastHealthSync = Date.now();
   } catch (error) {
@@ -1576,13 +1974,13 @@ async function refresh(force = false) {
   state.now = Date.now();
   updateSync();
   if (state.route === 'settings') {
-    if (force) await Promise.all([loadSettings(), loadProviders(), loadRouter()]);
+    if (force) await Promise.all([loadSettings(), loadProviders(), loadRouter(), loadWorkerSummary()]);
     return;
   }
   if ((!state.auto || document.hidden) && !force) return;
   if (state.route === 'environment') await loadEnvironment();
   else if (state.route === 'health') await loadHealth();
-  else await Promise.all([loadTasks(), loadDetail(state.selectedId)]);
+  else await Promise.all([loadTasks(), loadDetail(state.selectedId), loadWorkerSummary()]);
 }
 
 function updateSync() {
@@ -1605,8 +2003,12 @@ function updateSync() {
   syncEl.className = `sync is-${status}`;
   syncTextEl.textContent = status === 'live' ? '已连接' : status === 'paused' ? '已暂停' : message;
   syncEl.title = message;
-  if (state.route === 'tasks') detailEl.querySelectorAll('[data-elapsed-start]').forEach(element => {
+  document.querySelectorAll('[data-elapsed-start]').forEach(element => {
     element.textContent = elapsedClock(Number(element.dataset.elapsedStart), state.now);
+  });
+  document.querySelectorAll('[data-relative-time]').forEach(element => {
+    const value = Number(element.dataset.relativeTime);
+    if (value > 0) element.textContent = relative(value);
   });
 }
 
@@ -1620,6 +2022,20 @@ function applyTheme(theme) {
 }
 
 function bind() {
+  document.addEventListener('toggle', event => {
+    const node = event.target;
+    if (!(node instanceof HTMLDetailsElement)) return;
+    const key = node.dataset.disclosure;
+    if (!key) return;
+    const set = detailEl.contains(node) ? state.expanded : state.uiExpanded;
+    if (node.open) set.add(key);
+    else set.delete(key);
+  }, true);
+  topbarWorkerBtnEl?.addEventListener('click', () => void controlWorker(topbarWorkerBtnEl.dataset.workerAction));
+  healthView.addEventListener('click', event => {
+    const btn = event.target.closest('[data-worker-action]');
+    if (btn) void controlWorker(btn.dataset.workerAction);
+  });
   $('#environment-reload').addEventListener('click', () => void loadEnvironment());
   $('#environment-test-all').addEventListener('click', async () => {
     const targets = environment.data?.targets.filter(target => target.configured).map(target => target.id) ?? [];
@@ -1632,6 +2048,8 @@ function bind() {
     if (ok) void testEnvironment(targets);
   });
   environmentView.addEventListener('click', async event => {
+    const workerBtn = event.target.closest('[data-worker-action]');
+    if (workerBtn) { void controlWorker(workerBtn.dataset.workerAction); return; }
     const test = event.target.closest('[data-environment-test]');
     if (test) { void testEnvironment([test.dataset.environmentTest]); return; }
     const copyBtn = event.target.closest('#environment-copy');

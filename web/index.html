@@ -21,6 +21,11 @@
     <a href="#/settings" data-page="settings">设置</a>
   </nav>
   <div class="top-actions">
+    <div id="topbar-worker" class="topbar-worker is-offline">
+      <span class="topbar-worker-dot" aria-hidden="true"></span>
+      <span id="topbar-worker-text" class="topbar-worker-text">Worker 读取中…</span>
+      <button id="topbar-worker-btn" class="topbar-worker-btn" type="button" disabled>启动</button>
+    </div>
     <div id="monitor-actions" class="top-actions">
       <span id="sync-state" class="sync is-pending"><span class="sync-dot" aria-hidden="true"></span><span id="sync-text">连接中…</span></span>
       <label class="switch" title="每 3 秒刷新一次">
@@ -40,16 +45,77 @@
 <main id="health-view" class="page" aria-labelledby="health-title">
   <div class="page-inner">
     <header class="page-head">
-      <div><h1 id="health-title">运行健康</h1><p>查看任务状态和需要处理的异常。</p></div>
-      <a class="outline-link" href="#/tasks">查看全部任务 <span aria-hidden="true">→</span></a>
+      <div><h1 id="health-title">运行健康与调度台</h1><p>统一管理 Worker 启停、实时查看正在调用的模型与任务领取流水。</p></div>
+      <div class="page-head-actions">
+        <a class="outline-link" href="#/environment">环境检查</a>
+        <a class="primary-button" href="#/tasks">查看全部任务 <span aria-hidden="true">→</span></a>
+      </div>
     </header>
+
     <div id="health-service" class="health-service" role="status">正在连接本机监控…</div>
-    <div id="health-worker-warning" hidden></div>
-    <div id="health-counts" class="health-counts" aria-label="近期任务状态"></div>
-    <section class="panel overview-panel" aria-labelledby="exceptions-title">
-      <div class="panel-head"><h2 id="exceptions-title">最近异常</h2><span class="spacer"></span><a class="text-link" href="#/settings">模型设置 <span aria-hidden="true">→</span></a></div>
-      <div id="health-exceptions"><p class="overview-empty">正在读取最近异常…</p></div>
+
+    <section class="panel worker-console-card" aria-labelledby="worker-console-title">
+      <div class="panel-head worker-console-head">
+        <div class="worker-console-title-group">
+          <h2 id="worker-console-title">Worker 调度控制台</h2>
+          <span id="health-worker-pill" class="pill is-unconfigured">读取中</span>
+          <span id="health-worker-source" class="tag" hidden></span>
+        </div>
+        <div class="worker-console-actions">
+          <button id="health-worker-toggle" class="primary-button" type="button" disabled>启动 Worker</button>
+        </div>
+      </div>
+      <div class="worker-console-body">
+        <div class="worker-console-main">
+          <div class="worker-subblock">
+            <div class="worker-subhead">
+              <h3>在线实例与当前模型</h3>
+              <span id="health-worker-meta" class="worker-submeta"></span>
+            </div>
+            <div id="health-worker-instances" class="worker-instances">
+              <p class="overview-empty">正在读取 Worker 状态…</p>
+            </div>
+          </div>
+          <div class="worker-subblock">
+            <div class="worker-subhead">
+              <h3>待领取队列</h3>
+              <span id="health-queue-count" class="worker-submeta">0 个排队</span>
+            </div>
+            <div id="health-worker-queue" class="worker-queue"></div>
+          </div>
+          <div class="worker-subblock">
+            <div class="worker-subhead">
+              <h3>角色与模型映射</h3>
+              <a class="text-link" href="#/settings">修改配置 <span aria-hidden="true">→</span></a>
+            </div>
+            <div id="health-role-models" class="role-model-grid"></div>
+          </div>
+        </div>
+        <div class="worker-console-feed">
+          <div class="worker-subhead">
+            <h3>领取与执行过程流水</h3>
+            <span class="worker-submeta">按时间倒序展示</span>
+          </div>
+          <div id="health-worker-feed" class="worker-feed-wrap">
+            <p class="overview-empty">正在读取执行流水…</p>
+          </div>
+        </div>
+      </div>
+      <div id="health-worker-logs" class="worker-logs-wrap"></div>
     </section>
+
+    <div id="health-counts" class="health-counts" aria-label="近期任务状态"></div>
+
+    <div class="health-overview-grid">
+      <section class="panel overview-panel" aria-labelledby="exceptions-title">
+        <div class="panel-head"><h2 id="exceptions-title">需要处理的异常</h2><span class="spacer"></span><a class="text-link" href="#/tasks?status=blocked">查看阻塞 <span aria-hidden="true">→</span></a></div>
+        <div id="health-exceptions"><p class="overview-empty">正在读取最近异常…</p></div>
+      </section>
+      <section class="panel overview-panel" aria-labelledby="recent-tasks-title">
+        <div class="panel-head"><h2 id="recent-tasks-title">最近任务动态</h2><span class="spacer"></span><a class="text-link" href="#/tasks">全部任务 <span aria-hidden="true">→</span></a></div>
+        <div id="health-recent-tasks"><p class="overview-empty">正在读取最近任务…</p></div>
+      </section>
+    </div>
   </div>
 </main>
 
@@ -78,8 +144,11 @@
     <p id="environment-feedback" class="settings-feedback" role="status"></p>
     <section class="environment-section" aria-labelledby="environment-worker-title">
       <div class="settings-section-head">
-        <div><h2 id="environment-worker-title">Worker</h2><p>运行状态</p></div>
-        <span id="environment-worker-status" class="pill is-unconfigured">读取中</span>
+        <div><h2 id="environment-worker-title">Worker</h2><p>可在 Web 直接启停托管 Worker，或复制命令在外部终端启动</p></div>
+        <div class="settings-section-actions">
+          <span id="environment-worker-status" class="pill is-unconfigured">读取中</span>
+          <button id="environment-worker-toggle" class="primary-button" type="button" disabled>启动 Worker</button>
+        </div>
       </div>
       <div id="environment-worker"></div>
     </section>
@@ -197,11 +266,6 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
         </button>
       </div>
-      <label class="field-label">
-        <span>确认授权指令</span>
-        <input id="confirm-verify-input" type="text" autocomplete="off" spellcheck="false" placeholder="输入 RETRY 与调用编号确认">
-      </label>
-      <small id="confirm-verify-hint" class="confirm-verify-hint">需完整输入才可继续</small>
     </div>
     <footer class="dialog-actions">
       <button id="confirm-cancel" class="outline-link" type="button">取消</button>

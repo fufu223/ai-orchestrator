@@ -9,10 +9,10 @@ import { configuredSecrets, deleteProvider, listProviders, listRoleModels, listR
 import { resolveTask } from '../automation.js';
 import { resolve as taskResolution } from '../contract.js';
 import { Fault, redact } from '../protection.js';
-import { getTask, listTasks } from './read.js';
+import { getTask, listTasks, workerOverview } from './read.js';
 import { probeProvider } from '../provider-probe.js';
 import { EnvironmentMonitor, type EnvironmentTransport } from '../environment.js';
-import { workerStatus } from '../worker-status.js';
+import { WorkerController } from './worker-controller.js';
 
 const assetRoot = fileURLToPath(new URL('../../web/', import.meta.url));
 const assets = new Map<string, { file: string; type: string }>([
@@ -83,6 +83,7 @@ export async function startWebServer(db: DatabaseSync, dir: string, options: Web
   const log = options.log ?? (() => {});
   let probesRunning = 0;
   const environment = new EnvironmentMonitor(db, dir, options.environmentTransport);
+  const worker = new WorkerController(db, dir);
   const server = createServer((req, res) => {
     void route(req, res).catch(error => {
       if (req.aborted || res.destroyed) return;
@@ -101,6 +102,25 @@ export async function startWebServer(db: DatabaseSync, dir: string, options: Web
     }
     const url = new URL(req.url ?? '/', 'http://localhost');
     const path = url.pathname;
+    if (path === '/api/worker/start' || path === '/api/worker/stop') {
+      if (req.method !== 'POST') { sendError(res, 405, 'method_not_allowed', '此接口不支持该请求方法。'); return; }
+      if (req.headers.origin !== `http://${authority}`) {
+        sendError(res, 403, 'invalid_origin', '请从本机监控页面控制 Worker。');
+        return;
+      }
+      if (req.headers['content-type']?.split(';')[0]?.trim().toLowerCase() !== 'application/json') {
+        sendError(res, 415, 'unsupported_media_type', 'Worker 控制请求必须使用 JSON。');
+        return;
+      }
+      try {
+        const result = path.endsWith('/start') ? await worker.start() : await worker.stop();
+        sendJson(res, 200, { ...result, worker: workerOverview(db, dir, worker.state()) }, redactor(dir));
+      } catch (error) {
+        if (error instanceof Fault) sendError(res, error.code === 'worker_start_failed' ? 500 : 400, error.code, error.message);
+        else throw error;
+      }
+      return;
+    }
     if (path === '/api/environment/test' && req.method === 'POST') {
       if (req.headers.origin !== `http://${authority}`) { sendError(res, 403, 'invalid_origin', '请从本机监控页面测试连接。'); return; }
       if (req.headers['content-type']?.split(';')[0]?.trim().toLowerCase() !== 'application/json') {
@@ -215,11 +235,42 @@ export async function startWebServer(db: DatabaseSync, dir: string, options: Web
       return;
     }
     const scrub = redactor(dir);
-    if (path === '/api/environment') { sendJson(res, 200, environment.view(), scrub); return; }
+    if (path === '/api/worker') { sendJson(res, 200, workerOverview(db, dir, worker.state()), scrub); return; }
+    if (path === '/api/environment') {
+      const view = environment.view();
+      const control = worker.state();
+      sendJson(res, 200, {
+        ...view,
+        worker: {
+          ...view.worker,
+          instances: view.worker.instances.map(instance => ({
+            ...instance,
+            managed: Boolean(control.managed_running && control.managed_pid === instance.pid)
+          })),
+          managed: {
+            running: control.managed_running,
+            stopping: control.stopping,
+            pid: control.managed_pid,
+            started_at: control.started_at,
+            last_exit: control.last_exit
+          }
+        }
+      }, scrub);
+      return;
+    }
     if (path === '/api/health') {
       const count = db.prepare('SELECT count(*) AS value FROM tasks').get() as { value: number };
-      const data = listTasks(db, { status: 'exceptions', limit: 6 });
-      sendJson(res, 200, { ok: true, tasks: Number(count.value), now: data.generated_at, counts: data.counts, exceptions: data.tasks, worker: workerStatus(db) }, scrub);
+      const exceptions = listTasks(db, { status: 'exceptions', limit: 6 });
+      const recent = listTasks(db, { rootsOnly: true, limit: 6 });
+      sendJson(res, 200, {
+        ok: true,
+        tasks: Number(count.value),
+        now: exceptions.generated_at,
+        counts: exceptions.counts,
+        exceptions: exceptions.tasks,
+        recent_tasks: recent.tasks,
+        worker: workerOverview(db, dir, worker.state())
+      }, scrub);
       return;
     }
     if (path === '/api/tasks') {
@@ -259,9 +310,12 @@ export async function startWebServer(db: DatabaseSync, dir: string, options: Web
   return {
     url: `http://${shown}:${port}`,
     port,
-    close: () => new Promise<void>(resolve => {
+    close: async () => {
       server.closeAllConnections();
-      server.close(() => resolve());
-    })
+      await Promise.allSettled([
+        new Promise<void>(resolve => server.close(() => resolve())),
+        worker.close()
+      ]);
+    }
   };
 }

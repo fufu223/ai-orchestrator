@@ -887,3 +887,63 @@ test('failed tasks mark claimed steps as failed and retain last model in list', 
   assert.equal(summary.provider, 'analysis');
   assert.equal(summary.model, 'mock-analysis');
 });
+
+test('web can start and stop a managed worker and surfaces live model and claim activity', async t => {
+  const f = await fixture(t);
+  f.configure({ models: ['analysis', 'review'] });
+  const { server, call } = await f.web();
+  const postWorker = (action, origin = server.url) => call(`/api/worker/${action}`, {
+    method: 'POST', headers: { origin, 'content-type': 'application/json' }, body: '{}'
+  });
+
+  // Origin & method guardrails
+  assert.equal((await postWorker('start', 'https://example.invalid')).status, 403);
+  assert.equal((await call('/api/worker/start')).status, 405);
+
+  const initial = await call('/api/worker');
+  assert.equal(initial.status, 200);
+  assert.equal(initial.body.online, 0);
+  assert.equal(initial.body.managed.running, false);
+  assert.equal(initial.body.role_models.find(item => item.role === 'analysis').model, 'mock-analysis');
+  assert.equal(initial.body.role_models.find(item => item.role === 'router').model, 'jev-1.14');
+
+  // Start Web-managed worker
+  const started = await postWorker('start');
+  assert.equal(started.status, 200, JSON.stringify(started.body));
+  assert.equal(started.body.action, 'started');
+  assert.equal(started.body.worker.online, 1);
+  assert.equal(started.body.worker.managed.running, true);
+  assert.equal(started.body.worker.instances[0].managed, true);
+  assert.equal(started.body.worker.instances[0].activity_state, 'idle');
+
+  // Already running returns idempotent status without spawning a second instance
+  const again = await postWorker('start');
+  assert.equal(again.status, 200);
+  assert.equal(again.body.action, 'already_running');
+  assert.equal(again.body.worker.online, 1);
+
+  // Simulate a live claimed task owned by the managed worker PID and verify model & feed visibility
+  const pid = started.body.worker.instances[0].pid;
+  const task = f.submitTaskWith(f.submitInput({ title: 'Live worker visibility task', idempotency_key: 'live-worker-vis' }));
+  f.db.prepare("UPDATE automation SET status='running', owner=?, claimed_at=? WHERE task_id=?")
+    .run(pid, Date.now(), task.task_id);
+  const liveOverview = await call('/api/health');
+  assert.equal(liveOverview.status, 200);
+  assert.equal(liveOverview.body.worker.instances[0].activity_state, 'routing');
+  assert.equal(liveOverview.body.worker.instances[0].current.task_id, task.task_id);
+  assert.equal(liveOverview.body.worker.instances[0].current.model, 'jev-1.14');
+  assert.equal(liveOverview.body.worker.feed.some(item => item.kind === 'worker_started' && item.pid === pid), true);
+  assert.equal(liveOverview.body.worker.feed.some(item => item.kind === 'task_claimed' && item.task_id === task.task_id), true);
+  assert.equal(JSON.stringify(liveOverview.body).includes(roleKey), false);
+  assert.equal(JSON.stringify(liveOverview.body).includes(routerAuth), false);
+  f.db.prepare("UPDATE automation SET status='done', owner=NULL, claimed_at=NULL WHERE task_id=?").run(task.task_id);
+
+  // Stop Web-managed worker cleanly (graceful IPC marks stopped_at)
+  const stopped = await postWorker('stop');
+  assert.equal(stopped.status, 200, JSON.stringify(stopped.body));
+  assert.equal(stopped.body.action, 'stopped');
+  assert.equal(stopped.body.worker.online, 0);
+  assert.equal(stopped.body.worker.managed.running, false);
+  assert.equal(stopped.body.worker.state, 'offline');
+  assert.equal(stopped.body.worker.feed.some(item => item.kind === 'worker_stopped' && item.pid === pid), true);
+});

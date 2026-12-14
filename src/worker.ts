@@ -9,15 +9,37 @@ async function main() {
   const db = openStore(dir);
   let stopHeartbeat: (() => void) | undefined;
   let stopping = false;
-  for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, () => { stopping = true; });
+  const controller = new AbortController();
+  const requestStop = () => {
+    if (stopping) return;
+    stopping = true;
+    controller.abort();
+  };
+  for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, requestStop);
+  process.on('message', message => {
+    if (message === 'stop' || (message && typeof message === 'object' && (message as { type?: string }).type === 'stop')) {
+      requestStop();
+    }
+  });
+  process.once('disconnect', requestStop);
   try {
     stopHeartbeat = startWorkerHeartbeat(db);
     if (process.argv.includes('--once')) { await runOne(db, dir, undefined, () => stopping); return; }
     process.stdout.write(`AI Orchestrator worker ready (${dir}).\n`);
-    while (!stopping) if (!(await runOne(db, dir, undefined, () => stopping))) await delay(500);
+    while (!stopping) {
+      if (!(await runOne(db, dir, undefined, () => stopping))) {
+        if (stopping) break;
+        try { await delay(500, undefined, { signal: controller.signal }); }
+        catch { /* Aborted on stop request. */ }
+      }
+    }
   } finally {
     try { stopHeartbeat?.(); }
-    finally { db.close(); }
+    finally {
+      db.close();
+      process.removeAllListeners('message');
+      if (process.connected) process.disconnect();
+    }
   }
 }
 
