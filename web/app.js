@@ -338,7 +338,14 @@ const TASK_PROBLEMS = {
   worker_error: ['执行器异常退出，当前记录没有更具体的原因。', '检查执行器日志和任务检出目录。'],
   child_blocked: ['此任务依赖的子任务已失败或阻塞。', '打开关联子任务查看原因；若子任务已失败，可忽略并继续父任务或取消任务。'],
   waiting_on_child: ['正在等待必需的子任务完成。', '可打开关联子任务查看进度。'],
-  cancelled: ['任务已由用户取消。', '如需重新执行，可提交新任务。']
+  cancelled: ['任务已由用户取消。', '如需重新执行，可提交新任务。'],
+  invalid_retry: ['原调用上下文、配置或出站参数已变更，无法直接沿用原调用重试。', '核对配置是否变化，或提交新任务。'],
+  assignment_conflict: ['步骤绑定的角色或模型与当前请求不一致。', '检查任务绑定与配置，或提交新任务。'],
+  step_conflict: ['当前步骤已被占用或已有不同的调用记录。', '刷新任务详情核对步骤状态。'],
+  missing_key: ['当前模型供应商缺少可用密钥。', '请在模型设置或 Worker 环境变量中补齐密钥后继续。'],
+  document_write_failed: ['无法在任务工作树写入文档草稿。', '检查工作树权限或已有同名文件。'],
+  missing_artifact: ['缺少前序模型产物或任务检出目录，无法继续本地步骤。', '检查前一阶段输出或重新提交任务。'],
+  unusable_response: ['模型返回的数据格式无效或超过长度限制。', '检查该阶段的调用结果和供应商响应。']
 };
 
 function taskProblem(value) {
@@ -349,7 +356,11 @@ function taskProblem(value) {
   if (value?.code === 'analysis_blocked' && /[\u3400-\u9fff]/u.test(value.message ?? '')) {
     return [value.message, description[1]];
   }
-  return description ?? ['任务记录未提供可识别的失败原因。', '检查原任务的阶段和执行器日志。'];
+  if (description) return description;
+  if (value?.message) {
+    return [`任务异常（${value.code || 'error'}）：${value.message}`, '检查原任务的阶段记录和执行器日志。'];
+  }
+  return ['任务记录未提供可识别的失败原因。', '检查原任务的阶段和执行器日志。'];
 }
 
 function diagnosticText(diagnostic) {
@@ -409,11 +420,15 @@ function callHtml(call) {
   const result = call.result
     ? `<details data-disclosure="${esc(key)}" ${state.expanded.has(key) ? 'open' : ''}><summary>执行结果摘要</summary><pre class="block" data-scroll-key="${esc(key)}">${esc(call.result)}</pre></details>`
     : '';
+  const streamTag = call.role !== 'router'
+    ? `<span class="tag ${call.stream ? 'is-stream' : ''}">${call.stream ? '流式' : '非流式'}</span>`
+    : '';
+  const ttft = call.first_token_ms != null ? `<span>首字 ${esc(duration(call.first_token_ms))}</span>` : '';
   return `<div class="call">
     <div class="call-head">${pill(call.status)}<span class="call-role">${esc(roleLabel(call.role))}</span>
-      <span class="tag">第 ${call.attempt_no} 次</span>
+      <span class="tag">第 ${call.attempt_no} 次</span>${streamTag}
       <span class="call-model">${esc(call.provider)} / ${esc(call.model)}</span></div>
-    <div class="call-meta"><span>${esc(formatFull(call.started))}</span><span>${esc(duration(call.elapsed_ms))}</span>${tokens(call.usage) ? `<span>${esc(tokens(call.usage))}</span>` : ''}${call.retry_of_call_id ? '<span>重试调用</span>' : ''}</div>
+    <div class="call-meta"><span>${esc(formatFull(call.started))}</span><span>${esc(duration(call.elapsed_ms))}</span>${ttft}${tokens(call.usage) ? `<span>${esc(tokens(call.usage))}</span>` : ''}${call.retry_of_call_id ? '<span>重试调用</span>' : ''}</div>
     ${call.status === 'running' && call.role !== 'router' ? `<p class="dashboard-muted">${call.progress_state === 'streaming' ? '生成中' : '等待模型响应'}</p>` : ''}
     ${call.last_progress_at ? `<p class="dashboard-muted">最近模型进度 <time>${esc(formatFull(call.last_progress_at))}</time></p>` : ''}
     ${diag}${result}
@@ -469,7 +484,7 @@ function taskActionHtml(d) {
     buttons.push(`<button type="button" class="dashboard-action" data-task-action="${esc(primary.type)}" data-call-id="${esc(primary.callId ?? '')}">${label}</button>`);
   }
   const status = actions?.status ?? d.task?.status;
-  if (d.worker?.automatic && ['queued', 'blocked', 'retry_waiting', 'waiting_on_child', 'failed'].includes(status) && blocker?.code !== 'cancelled') {
+  if (d.worker?.automatic && ['queued', 'blocked', 'retry_waiting', 'waiting_on_child'].includes(status) && blocker?.code !== 'cancelled') {
     buttons.push('<button type="button" class="outline-link" data-task-action="cancel">取消任务</button>');
   }
   return buttons.join('');
@@ -593,7 +608,11 @@ function dashboardDecision(d) {
 
 function dashboardWorker(d) {
   const { task, worker } = d;
-  const status = worker.alive ? '进程在线' : !worker.automatic ? '手动执行' : worker.owner ? '进程离线' : '尚未领取';
+  const hasExecuted = Boolean(d.calls?.length || d.lifecycle?.some(step => step.status !== 'waiting'));
+  const status = worker.alive ? '进程在线' : !worker.automatic ? '手动执行' : worker.owner ? '进程离线'
+    : task.status === 'done' ? '已完成释放'
+      : ['failed', 'blocked'].includes(task.status) && hasExecuted ? '已释放队列'
+        : hasExecuted ? '已执行过' : '尚未领取';
   const fields = [
     ['进程 ID', worker.owner],
     ['领取时间', worker.claimed_at ? formatFull(worker.claimed_at) : null],
@@ -786,7 +805,11 @@ function renderProviderControls() {
 function renderProviders() {
   if (!suppliers.data) return;
   const list = suppliers.data.providers;
-  providersListEl.innerHTML = list.length ? list.map((provider, index) => `
+  providersListEl.innerHTML = list.length ? list.map((provider, index) => {
+    const modeInfo = provider.stream
+      ? `流式 · 首字 ${Math.round((provider.first_token_timeout_ms ?? Math.max(provider.idle_timeout_ms ?? 45000, 90000)) / 1000)}s / 空闲 ${Math.round((provider.idle_timeout_ms ?? 45000) / 1000)}s`
+      : `非流式 · ${Math.round((provider.request_timeout_ms ?? 180000) / 1000)}s`;
+    return `
     <article class="provider-card">
       <div class="provider-card-head">
         <div class="provider-card-title"><h3>${esc(provider.label)}</h3><code>${esc(provider.id)}</code></div>
@@ -795,9 +818,10 @@ function renderProviders() {
           <button class="outline-link" type="button" data-delete-provider="${index}" aria-label="删除 ${esc(provider.label)}">删除</button>
         </div>
       </div>
-      <p class="provider-meta">${esc(providerPresets[provider.protocol]?.label ?? provider.protocol)} · ${provider.models.length} 个模型 · ${provider.auth === 'none' ? '无认证' : provider.key_env ? `环境变量 ${esc(provider.key_env)}` : provider.has_api_key ? '已保存密钥' : '未配置密钥'}</p>
+      <p class="provider-meta">${esc(providerPresets[provider.protocol]?.label ?? provider.protocol)} · ${provider.models.length} 个模型 · ${esc(modeInfo)} · ${provider.auth === 'none' ? '无认证' : provider.key_env ? `环境变量 ${esc(provider.key_env)}` : provider.has_api_key ? '已保存密钥' : '未配置密钥'}</p>
       <p class="provider-address">${esc(provider.base_url)}</p>
-    </article>`).join('') : '<p class="overview-empty">还没有供应商。新增后，可在角色模型中选择对应模型。</p>';
+    </article>`;
+  }).join('') : '<p class="overview-empty">还没有供应商。新增后，可在角色模型中选择对应模型。</p>';
   renderProviderControls();
 }
 
@@ -824,7 +848,23 @@ function updateProviderHints() {
   const preset = providerPresets[protocol];
   $('#provider-url-label').textContent = full ? '完整端点' : 'Base URL';
   $('#provider-base-url').placeholder = full ? `${preset.url}${preset.path}` : preset.url;
-  $('#provider-url-hint').textContent = full ? '直接使用该地址，不追加路径。Gemini 可在路径中用 {model}。' : `自动追加 ${preset.path}`;
+  const urlHint = $('#provider-url-hint');
+  let hintText = full ? '直接使用该地址，不追加路径。Gemini 可在路径中用 {model}。' : `自动追加 ${preset.path}`;
+  let warnPath = false;
+  if (!full && (protocol === 'openai_chat' || protocol === 'openai_responses')) {
+    const rawUrl = $('#provider-base-url').value.trim();
+    if (rawUrl) {
+      try {
+        const parsed = new URL(rawUrl);
+        if (!/\/v1(?:\/|$)/i.test(parsed.pathname)) {
+          warnPath = true;
+          hintText = `自动追加 ${preset.path}（建议确认：多数 OpenAI 兼容网关需要以 /v1 结尾，缺少 /v1 可能导致中转异常切渠道或超时）`;
+        }
+      } catch { /* Wait for valid URL input. */ }
+    }
+  }
+  urlHint.textContent = hintText;
+  urlHint.classList.toggle('field-hint-warn', warnPath);
   const noAuth = $('#provider-auth').value === 'none';
   const useEnv = Boolean($('#provider-key-env').value.trim());
   $('#provider-env-field').hidden = noAuth;
@@ -871,6 +911,7 @@ function openProviderEditor(provider = null) {
   $('#provider-key-env').value = provider?.key_env ?? '';
   $('#provider-protocol').value = provider?.protocol ?? 'openai_chat';
   $('#provider-stream').checked = provider?.stream ?? false;
+  $('#provider-first-token-timeout').value = (provider?.first_token_timeout_ms ?? Math.max(provider?.idle_timeout_ms ?? 45000, 90000)) / 1000;
   $('#provider-idle-timeout').value = (provider?.idle_timeout_ms ?? 45000) / 1000;
   $('#provider-request-timeout').value = (provider?.request_timeout_ms ?? 180000) / 1000;
   $('#provider-auth').value = provider?.auth ?? 'auto';
@@ -941,6 +982,7 @@ async function saveProvider(event) {
   const provider = {
     label, base_url, protocol, auth, endpoint_mode, models,
     stream: $('#provider-stream').checked,
+    first_token_timeout_ms: Number($('#provider-first-token-timeout').value) * 1000,
     idle_timeout_ms: Number($('#provider-idle-timeout').value) * 1000,
     request_timeout_ms: Number($('#provider-request-timeout').value) * 1000,
     ...(key_env ? { key_env } : {}), ...(api_key ? { api_key } : {})
@@ -1095,7 +1137,7 @@ function bindProviders() {
     clearProbeResults();
     updateProviderHints();
   });
-  for (const selector of ['#provider-protocol', '#provider-auth', '#provider-endpoint-mode', '#provider-key-env']) {
+  for (const selector of ['#provider-base-url', '#provider-protocol', '#provider-auth', '#provider-endpoint-mode', '#provider-key-env']) {
     $(selector).addEventListener('input', updateProviderHints);
   }
   $('#provider-model-read').addEventListener('click', () => void runProviderProbe('models'));

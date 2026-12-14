@@ -66,6 +66,8 @@ function viewCall(call: DbRow, retriedIds: Set<string>) {
     goal: clip(call.summary, 300),
     result: call.result ? clip(call.result, 2000) : null,
     usage: isObject(usage) ? usage : null,
+    stream: call.progress_state === 'waiting' || call.progress_state === 'streaming',
+    first_token_ms: isObject(usage) && typeof usage.first_token_ms === 'number' ? usage.first_token_ms : null,
     progress_state: call.progress_state === 'waiting' || call.progress_state === 'streaming' ? call.progress_state : null,
     last_progress_at: call.last_progress_at === null || call.last_progress_at === undefined ? null : asNumber(call.last_progress_at),
     diagnostic: isObject(diagnostic) ? {

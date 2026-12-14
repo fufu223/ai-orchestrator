@@ -256,7 +256,12 @@ test('the monitor shows live model progress and an interrupted response blocks o
     });
     assert.equal(retried.status, 200);
     assert.equal(await f.run(), true);
-    assert.equal((await detail()).task.status, 'done');
+    const doneDetail = await detail();
+    assert.equal(doneDetail.task.status, 'done');
+    const doneCall = doneDetail.lifecycle[1].calls.at(-1);
+    assert.equal(doneCall.stream, true);
+    assert.equal(typeof doneCall.first_token_ms, 'number');
+    assert.ok(doneCall.first_token_ms >= 0);
     assert.equal(f.model.requests.length, 3);
     assert.equal(f.model.requests.at(-1).stream, true);
   } finally {
@@ -683,11 +688,12 @@ test('Web providers reach their configured protocols through MCP delegation', as
     assert.equal((await put(route, { revision: configured.body.revision, id,
       provider: { ...edit, models: [{ alias: 'other', id: 'other-model' }] } })).body.error.code, 'model_in_use');
     const edited = await put(route, { revision: configured.body.revision, id, provider: { ...edit, label: 'Edited label',
-      stream: true, idle_timeout_ms: 95_000, request_timeout_ms: 320_000 } });
+      stream: true, first_token_timeout_ms: 120_000, idle_timeout_ms: 95_000, request_timeout_ms: 320_000 } });
     assert.equal(edited.status, 200);
     const savedProvider = edited.body.providers.find(entry => entry.id === id);
     assert.equal(savedProvider.has_api_key, auth !== 'none');
     assert.equal(savedProvider.stream, true);
+    assert.equal(savedProvider.first_token_timeout_ms, 120_000);
     assert.equal(savedProvider.idle_timeout_ms, 95_000);
     assert.equal(savedProvider.request_timeout_ms, 320_000);
     assert.ok(!JSON.stringify(edited.body).includes(key));

@@ -229,6 +229,7 @@
       <label class="field-label">API 协议<select id="provider-protocol" name="protocol"><option value="openai_chat">OpenAI Chat Completions</option><option value="openai_responses">OpenAI Responses</option><option value="anthropic_messages">Anthropic Messages</option><option value="gemini">Gemini</option></select></label>
       <label class="field-label">地址模式<select id="provider-endpoint-mode" name="endpoint_mode"><option value="base">Base URL（自动拼接路径）</option><option value="full">完整端点（直接使用）</option></select></label>
       <label class="field-label provider-wide"><span><input id="provider-stream" type="checkbox"> 流式响应（按模型内容进度计时）</span></label>
+      <label class="field-label">流式首字等待上限（秒）<input id="provider-first-token-timeout" type="number" min="5" max="1800" step="1" value="90" required></label>
       <label class="field-label">流式无进展超时（秒）<input id="provider-idle-timeout" type="number" min="5" max="600" step="1" value="45" required></label>
       <label class="field-label">非流式等待上限（秒）<input id="provider-request-timeout" type="number" min="45" max="1800" step="1" value="180" required></label>
       <label class="field-label">认证方式<select id="provider-auth" name="auth"><option value="auto">按协议自动选择</option><option value="bearer">Bearer</option><option value="api_key">协议对应的 Key 请求头</option><option value="none">无认证</option></select></label>

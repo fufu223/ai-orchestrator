@@ -70,9 +70,11 @@ export async function delegateModel(db: DatabaseSync, dir: string, input: Delega
       }
     }
     const id = randomUUID();
+    let firstProgress: number | null = null;
     let lastProgress: number | null = null;
     let lastSaved = 0;
     const client = p.client(at => {
+      if (firstProgress === null) firstProgress = at;
       lastProgress = at;
       if (at - lastSaved < 1000) return;
       try {
@@ -87,12 +89,12 @@ export async function delegateModel(db: DatabaseSync, dir: string, input: Delega
         JSON.stringify({ task_id, step_id, ...fields, ...p.selectors }), process.pid, attempt, parent ?? null, Date.now(), p.stream ? 'waiting' : null);
     if (authorizedParent) db.prepare(`INSERT INTO events(id,task_id,step_id,input_hash,category,summary,evidence,result)
       VALUES(?,?,?,?,'retry_authorized',?,'[]',?)`).run(randomUUID(), task_id, step_id, hash, authorization!, JSON.stringify({ parent, call_id: id }));
-    return { id, client, lastProgress: () => lastProgress };
+    return { id, client, firstProgress: () => firstProgress, lastProgress: () => lastProgress };
   });
   if (claim.cached) return claim.cached;
   const started = Date.now();
   let result: string;
-  let usage = null;
+  let usage: Record<string, number> | null = null;
   try {
     const reply = await claim.client();
     const content = reply.content;
@@ -100,11 +102,15 @@ export async function delegateModel(db: DatabaseSync, dir: string, input: Delega
       throw new Fault('unusable_response', 'Model response empty or too large.');
     guard(content, 'response.content', p.secrets);
     result = content;
+    const tokenUsage: Record<string, number> = {};
     if (reply.usage) {
       const { prompt_tokens, completion_tokens, total_tokens } = reply.usage;
       if ([prompt_tokens, completion_tokens, total_tokens].every(n => Number.isSafeInteger(n) && n >= 0))
-        usage = JSON.stringify({ prompt_tokens, completion_tokens, total_tokens });
+        Object.assign(tokenUsage, { prompt_tokens, completion_tokens, total_tokens });
     }
+    const fp = claim.firstProgress();
+    if (p.stream && fp !== null) tokenUsage.first_token_ms = Math.max(0, fp - started);
+    if (Object.keys(tokenUsage).length) usage = tokenUsage;
   } catch (err) {
     // Provider errors can contain a complete request or response. Persist only safe diagnostics.
     const status = err && typeof err === 'object' && 'status' in err ? err.status : undefined;
@@ -112,13 +118,16 @@ export async function delegateModel(db: DatabaseSync, dir: string, input: Delega
       : { code: 'upstream_error', ...(typeof status === 'number' && Number.isInteger(status) ? { http_status: status } : {}),
         hint: providerHint(err), message: 'No usable response. Verify endpoint, credentials and provider status.' };
     const safe = retryDiagnostic(err);
-    db.prepare("UPDATE calls SET status='unknown',elapsed_ms=?,diagnostic=?,last_progress_at=? WHERE id=? AND status='running'")
-      .run(Date.now() - started, JSON.stringify({ ...diagnostic, ...safe }), claim.lastProgress(), claim.id);
+    const fp = claim.firstProgress();
+    const partialUsage = p.stream && fp !== null ? JSON.stringify({ first_token_ms: Math.max(0, fp - started) }) : null;
+    db.prepare("UPDATE calls SET status='unknown',elapsed_ms=?,usage=COALESCE(?,usage),diagnostic=?,last_progress_at=? WHERE id=? AND status='running'")
+      .run(Date.now() - started, partialUsage, JSON.stringify({ ...diagnostic, ...safe }), claim.lastProgress(), claim.id);
     return callView(byId(claim.id)!);
   }
   return transaction(db, () => {
-    db.prepare("UPDATE calls SET status='done',result=?,usage=?,elapsed_ms=?,last_progress_at=? WHERE id=?")
-      .run(result, usage, Date.now() - started, claim.lastProgress(), claim.id);
+    const fp = claim.firstProgress();
+    db.prepare("UPDATE calls SET status='done',result=?,usage=?,elapsed_ms=?,progress_state=CASE WHEN ? THEN 'streaming' ELSE progress_state END,last_progress_at=? WHERE id=?")
+      .run(result, usage ? JSON.stringify(usage) : null, Date.now() - started, p.stream && fp !== null ? 1 : 0, claim.lastProgress(), claim.id);
     if (!options.analysisRound) {
       db.prepare("UPDATE steps SET status='done' WHERE id=?").run(step_id);
       if (binding) advanceWorkflow(db, task_id);

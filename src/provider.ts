@@ -239,8 +239,9 @@ export function selectProvider(dir: string, input: Delegate, root: string, bindi
       return async () => {
         const controller = new AbortController();
         let hasProgress = false;
-        const wait = stream ? p.idleTimeoutMs : p.requestTimeoutMs;
-        const timer = setTimeout(() => controller.abort(), wait);
+        const idleWait = p.idleTimeoutMs;
+        const firstWait = p.firstTokenTimeoutMs ?? (idleWait < 45_000 ? idleWait : Math.max(idleWait, 90_000));
+        let timer = setTimeout(() => controller.abort(), stream ? firstWait : p.requestTimeoutMs);
         timer.unref();
         try {
           if (sdk) return unpackReply(p.protocol, await sdk.chat.completions.create(body as OpenAI.Chat.ChatCompletionCreateParamsNonStreaming,
@@ -257,12 +258,23 @@ export function selectProvider(dir: string, input: Delegate, root: string, bindi
             catch { throw new Fault('unusable_response', 'Provider did not return valid JSON.'); }
           }
           return await readStream(response, p.protocol, () => {
-            hasProgress = true;
-            timer.refresh();
+            if (!hasProgress) {
+              hasProgress = true;
+              if (idleWait !== firstWait) {
+                clearTimeout(timer);
+                timer = setTimeout(() => controller.abort(), idleWait);
+                timer.unref();
+              } else {
+                timer.refresh();
+              }
+            } else {
+              timer.refresh();
+            }
             onProgress(Date.now());
           });
         } catch (error) {
           if (controller.signal.aborted || error instanceof OpenAI.APIConnectionTimeoutError) {
+            const wait = !stream ? p.requestTimeoutMs : hasProgress ? idleWait : firstWait;
             const code = !stream ? 'request_timeout' : hasProgress ? 'idle_timeout' : 'waiting_first_response';
             throw new Fault(code, `The model did not deliver ${hasProgress ? 'further progress' : 'a usable response'} within ${wait} ms.`);
           }

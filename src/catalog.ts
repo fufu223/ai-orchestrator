@@ -12,11 +12,13 @@ const providerName = name.regex(/^[\p{L}\p{N}_.-]+$/u);
 export const envName = z.string().regex(/^[A-Z_][A-Z0-9_]*$/);
 const streamMode = z.boolean();
 const idleTimeout = z.number().int().min(5_000).max(600_000);
+const firstTokenTimeout = z.number().int().min(5_000).max(1_800_000);
 const requestTimeout = z.number().int().min(45_000).max(1_800_000);
 const connection = z.strictObject({
   base_url: z.url(), api_key: z.union([z.literal(''), z.string().trim().min(6)]).optional(), key_env: envName.optional(),
   evidence_worktrees: z.array(z.string()).default([]),
   stream: streamMode.default(false), idle_timeout_ms: idleTimeout.default(45_000),
+  first_token_timeout_ms: firstTokenTimeout.optional(),
   request_timeout_ms: requestTimeout.default(180_000),
   protocol: z.enum(protocols).default('openai_chat'), auth: z.enum(authModes).default('auto'),
   endpoint_mode: z.enum(endpointModes).default('base')
@@ -131,7 +133,8 @@ export function resolveProfile(dir: string, input: Pick<Delegate, 'role' | 'prov
   const finish = (profile: Connection, selected: Binding, model: string, selectors: Pick<Delegate, 'provider' | 'model'>) => ({
     model, alias: selected.provider, binding: selected, selectors, base_url: profile.base_url,
     endpointMode: profile.endpoint_mode, protocol: profile.protocol, auth: profile.auth,
-    stream: profile.stream, idleTimeoutMs: profile.idle_timeout_ms, requestTimeoutMs: profile.request_timeout_ms,
+    stream: profile.stream, idleTimeoutMs: profile.idle_timeout_ms,
+    firstTokenTimeoutMs: profile.first_token_timeout_ms, requestTimeoutMs: profile.request_timeout_ms,
     keyEnv: profile.key_env ?? 'local-config', apiKey: keyFor(profile), evidence_worktrees: profile.evidence_worktrees,
     secrets: [...configuredSecrets(dir), keyFor(profile) ?? '']
   });
@@ -315,7 +318,8 @@ const providerUpdate = z.strictObject({
     auth: z.enum(authModes).default('auto'), endpoint_mode: z.enum(endpointModes).default('base'),
     api_key: z.string().trim().min(6).max(4096).regex(/^[\x21-\x7e]+$/).optional(), key_env: envName.max(120).optional(),
     evidence_worktrees: z.array(z.string().trim().min(1).max(2048)).max(50).optional(),
-    stream: streamMode.optional(), idle_timeout_ms: idleTimeout.optional(), request_timeout_ms: requestTimeout.optional(),
+    stream: streamMode.optional(), idle_timeout_ms: idleTimeout.optional(),
+    first_token_timeout_ms: firstTokenTimeout.optional(), request_timeout_ms: requestTimeout.optional(),
     models: z.array(z.strictObject({ alias: name, id: z.string().trim().min(1).max(200) })).min(1).max(50)
   })
 });
@@ -327,7 +331,9 @@ function providerSettingsView(settings: Settings, revision: string) {
     id, label: provider.label ?? id, base_url: provider.base_url, protocol: provider.protocol, auth: provider.auth,
     endpoint_mode: provider.endpoint_mode, has_api_key: Boolean(provider.api_key), key_env: provider.key_env ?? null,
     evidence_worktrees: provider.evidence_worktrees,
-    stream: provider.stream, idle_timeout_ms: provider.idle_timeout_ms, request_timeout_ms: provider.request_timeout_ms,
+    stream: provider.stream, idle_timeout_ms: provider.idle_timeout_ms,
+    first_token_timeout_ms: provider.first_token_timeout_ms ?? Math.max(provider.idle_timeout_ms, 90_000),
+    request_timeout_ms: provider.request_timeout_ms,
     models: Object.entries(provider.models).map(([alias, id]) => ({ alias, id }))
   })) };
 }
@@ -352,7 +358,7 @@ export function saveProvider(dir: string, body: unknown) {
   const input = providerUpdate.parse(body);
   const { config, settings, revision } = readModelSettings(dir);
   if (input.revision !== revision) throw staleSettings();
-  const { api_key, key_env, evidence_worktrees, models, stream, idle_timeout_ms, request_timeout_ms, ...fields } = input.provider;
+  const { api_key, key_env, evidence_worktrees, models, stream, idle_timeout_ms, first_token_timeout_ms, request_timeout_ms, ...fields } = input.provider;
   const previous = Object.hasOwn(settings.providers, input.id) ? settings.providers[input.id] : undefined;
   const modelMap = Object.fromEntries(models.map(({ alias, id }) => [alias, id]));
   if (Object.keys(modelMap).length !== models.length) throw new Fault('duplicate_model', '同一供应商内的模型别名不能重复。');
@@ -373,6 +379,7 @@ export function saveProvider(dir: string, body: unknown) {
       throw new Fault('model_in_use', '模型已被角色或默认配置使用，请先更换绑定。');
   }
   const next = { ...fields, stream: stream ?? previous?.stream, idle_timeout_ms: idle_timeout_ms ?? previous?.idle_timeout_ms,
+    first_token_timeout_ms: first_token_timeout_ms ?? previous?.first_token_timeout_ms,
     request_timeout_ms: request_timeout_ms ?? previous?.request_timeout_ms, api_key: literal, key_env: fields.auth === 'none' ? undefined : key_env,
     ...(evidence_worktrees !== undefined ? { evidence_worktrees }
       : previous && Object.hasOwn((config.providers as object), input.id)

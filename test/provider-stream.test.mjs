@@ -156,3 +156,25 @@ test('throwing onProgress callback does not break an active stream when guarded 
   assert.equal(result.content, 'ok');
   assert.equal(progressCalls, 1);
 });
+
+test('first_token_timeout_ms separates slow first token wait from mid-stream idle timeout', async t => {
+  const call = await fixture(t, (req, res) => {
+    res.setHeader('content-type', 'text/event-stream');
+    res.write(': connected\n\n');
+    if (req.url === '/slow-first-ok') {
+      schedule(res, 5300, () => res.end(sse(chat({ content: 'ready' }, 'stop')) + sse('[DONE]')));
+      return;
+    }
+    if (req.url === '/mid-stall') {
+      schedule(res, 100, () => res.write(sse(chat({ content: 'head' }))));
+    }
+  });
+  const [ok, stalled] = await Promise.allSettled([
+    call({ path: '/slow-first-ok', stream: true, idle_timeout_ms: 5000, first_token_timeout_ms: 6500 }),
+    call({ path: '/mid-stall', stream: true, idle_timeout_ms: 5000, first_token_timeout_ms: 15000 })
+  ]);
+  assert.equal(ok.status, 'fulfilled');
+  assert.equal(ok.value.content, 'ready');
+  assert.equal(stalled.status, 'rejected');
+  assert.equal(stalled.reason.code, 'idle_timeout');
+});
